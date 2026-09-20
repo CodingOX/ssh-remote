@@ -220,10 +220,66 @@ func parseGlobal(argv []string) (*app.Config, []string, error) {
 	return cfg, argv[i:], nil
 }
 
+// globalFlagNames 是 parseGlobal 认识的全局旗标名（含 --k=v 形式的前缀）。
+// 仅用于在子命令之后误放全局旗标时给出明确的使用错误，不参与实际解析。
+var globalFlagNames = []string{"--config", "--policy", "--timeout", "--workdir"}
+
+// matchGlobalFlag 报告 a 是否为全局旗标（支持 `--timeout 30s` 与 `--timeout=30s` 两种写法）。
+func matchGlobalFlag(a string) string {
+	for _, name := range globalFlagNames {
+		if a == name || strings.HasPrefix(a, name+"=") {
+			return name
+		}
+	}
+	return ""
+}
+
+// detectMisplacedGlobalFlag 检测远端命令“首参”是否是误放的全局旗标。
+//
+// 背景：parseGlobal 只在第一个非 flag 参数之前解析全局旗标。若写成
+// `exec <host> --workdir /x -- cmd`（SKILL 文档旧示例即为此写法），
+// 该旗标既不会被本机解析、又会被当成远端命令原样发送，远端 shell 报
+// “--: invalid option”。这是典型的静默失败：本机不报错，远端错误信息
+// 与真实原因无关，排查成本极高。
+//
+// 为什么只看首参：只有首参才是“放错位置的全局旗标”。远端命令内部合法
+// 出现同名旗标的情形很常见（如 `docker run --timeout 30 ...`），若全量
+// 扫描会误伤合法命令，比静默失败更糟。
+func detectMisplacedGlobalFlag(rest []string) error {
+	if len(rest) == 0 {
+		return nil
+	}
+	// 允许 `--` 作为命令分隔符；真正的旗标位在其后。
+	head := rest
+	if head[0] == "--" {
+		head = head[1:]
+	}
+	if len(head) == 0 {
+		return nil
+	}
+	if name := matchGlobalFlag(head[0]); name != "" {
+		return fmt.Errorf(
+			"global flag %s must be placed before the subcommand, e.g. "+
+				"`ssh-remote %s <value> exec <host> -- <command...>`",
+			name, name)
+	}
+	return nil
+}
+
+
 func parseExec(args []string) (host string, cmd []string, err error) {
 	if len(args) < 1 {
 		return "", nil, fmt.Errorf("usage: exec <host> -- <command...>")
 	}
+	// 全局旗标写在 exec 与 host 之间（`exec --workdir /tmp h -- cmd`）时，
+	// host 位会落到旗标上，后续 ssh 以一个不存在的 Host 去连接，报错同样失真。
+	if name := matchGlobalFlag(args[0]); name != "" {
+		return "", nil, fmt.Errorf(
+			"global flag %s must be placed before the subcommand, e.g. "+
+				"`ssh-remote %s <value> exec <host> -- <command...>`",
+			name, name)
+	}
+
 	host = args[0]
 	rest := args[1:]
 	// 跳过可选 --
@@ -232,6 +288,10 @@ func parseExec(args []string) (host string, cmd []string, err error) {
 	}
 	if len(rest) == 0 {
 		return host, nil, fmt.Errorf("command is required")
+	}
+	// 拦截误放的全局旗标（见 detectMisplacedGlobalFlag 注释）。
+	if err := detectMisplacedGlobalFlag(rest); err != nil {
+		return host, nil, err
 	}
 	return host, rest, nil
 }

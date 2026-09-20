@@ -112,3 +112,81 @@ func TestParseGlobalVersionAndHelpFlags(t *testing.T) {
 		t.Fatal("isMetaSub should not accept exec")
 	}
 }
+
+func TestParseExecMisplacedGlobalFlag(t *testing.T) {
+	// 回归：SKILL 文档旧示例 `exec <host> --workdir /x -- <cmd>` 的写法曾静默失败
+	// （旗标被当远端命令发走，远端报 “--: invalid option”），现在应提前给出 usage 错误。
+	cases := []struct {
+		name string
+		args []string
+		flag string
+	}{
+		{"workdir after host", []string{"h", "--workdir", "/tmp", "--", "pwd"}, "--workdir"},
+		{"timeout after host", []string{"h", "--timeout", "30s", "--", "pwd"}, "--timeout"},
+		{"config after host", []string{"h", "--config", "/x", "--", "pwd"}, "--config"},
+		{"policy after host", []string{"h", "--policy", "/x", "--", "pwd"}, "--policy"},
+		{"flag=value form", []string{"h", "--workdir=/tmp", "--", "pwd"}, "--workdir"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseExec(tc.args)
+			if err == nil {
+				t.Fatalf("args=%v: want usage error, got nil", tc.args)
+			}
+			if !strings.Contains(err.Error(), tc.flag) {
+				t.Fatalf("error %q should name flag %s", err.Error(), tc.flag)
+			}
+			if !strings.Contains(err.Error(), "before the subcommand") {
+				t.Fatalf("error %q should explain correct placement", err.Error())
+			}
+		})
+	}
+}
+
+func TestParseExecAllowsRemoteFlags(t *testing.T) {
+	// 反向约束：远端命令内部合法出现同名旗标不得被误伤。
+	cases := [][]string{
+		{"h", "--", "docker", "run", "--timeout", "30", "img"},
+		{"h", "docker", "run", "--timeout", "30", "img"},
+		{"h", "--", "cmd", "--workdir", "/x"},
+		{"h", "--", "--help"},
+		{"h", "--", "date", "+%F"},
+	}
+	for _, args := range cases {
+		host, cmd, err := parseExec(args)
+		if err != nil {
+			t.Fatalf("args=%v: unexpected error %v", args, err)
+		}
+		if host != "h" {
+			t.Fatalf("args=%v: host=%q want h", args, host)
+		}
+		if len(cmd) == 0 {
+			t.Fatalf("args=%v: empty command", args)
+		}
+	}
+}
+
+func TestParseExecStillRejectsEmptyCommand(t *testing.T) {
+	if _, _, err := parseExec([]string{"h"}); err == nil {
+		t.Fatal("want error when command missing")
+	}
+	if _, _, err := parseExec([]string{"h", "--"}); err == nil {
+		t.Fatal("want error when only -- given")
+	}
+	if _, _, err := parseExec(nil); err == nil {
+		t.Fatal("want error when host missing")
+	}
+}
+
+func TestParseExecGlobalFlagInHostSlot(t *testing.T) {
+	// 回归：`exec --workdir /tmp h -- cmd` 会把旗标当 host，ssh 连一个不存在的 Host。
+	for _, flag := range []string{"--workdir", "--timeout", "--config", "--policy"} {
+		_, _, err := parseExec([]string{flag, "value", "h", "--", "pwd"})
+		if err == nil {
+			t.Fatalf("%s in host slot: want usage error, got nil", flag)
+		}
+		if !strings.Contains(err.Error(), flag) {
+			t.Fatalf("%s: error %q should name the flag", flag, err.Error())
+		}
+	}
+}
