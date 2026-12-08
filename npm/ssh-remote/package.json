@@ -1,0 +1,44 @@
+{
+  "name": "@codingox/ssh-remote",
+  "version": "0.0.0-dev",
+  "description": "Thin OpenSSH wrapper CLI for AI Agent skills (cross-platform Go binary distribution)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CodingOX/ssh-remote.git"
+  },
+  "homepage": "https://github.com/CodingOX/ssh-remote#readme",
+  "bugs": {
+    "url": "https://github.com/CodingOX/ssh-remote/issues"
+  },
+  "keywords": [
+    "ssh",
+    "openssh",
+    "cli",
+    "agent",
+    "skill",
+    "ops"
+  ],
+  "bin": {
+    "ssh-remote": "bin/ssh-remote.js"
+  },
+  "files": [
+    "bin/ssh-remote.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@codingox/ssh-remote-darwin-arm64": "0.0.0-dev",
+    "@codingox/ssh-remote-darwin-x64": "0.0.0-dev",
+    "@codingox/ssh-remote-linux-arm64": "0.0.0-dev",
+    "@codingox/ssh-remote-linux-x64": "0.0.0-dev",
+    "@codingox/ssh-remote-win32-arm64": "0.0.0-dev",
+    "@codingox/ssh-remote-win32-x64": "0.0.0-dev"
+  }
+}

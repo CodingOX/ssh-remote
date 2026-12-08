@@ -1,5 +1,7 @@
 # 构建产物
 /bin/
+/dist/
+/npm-stage/
 *.exe
 *.test
 *.out
