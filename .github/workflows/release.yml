@@ -25,6 +25,10 @@ jobs:
         with:
           go-version: "1.22.x"
           cache: false
+      # actions/setup-node v7.2.0（Node.js 24）
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
       - name: Verify tag format and module tests
         run: |
           if ! printf '%s\n' "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -33,6 +37,7 @@ jobs:
             exit 1
           fi
           go test ./...
+          node --test npm/test/*.test.js
 
   verify-windows:
     name: Verify module tests (Windows)
@@ -144,3 +149,53 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --title "ssh-remote ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  publish-npm:
+    name: Publish npm packages
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # actions/checkout v5.0.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      # actions/setup-node v7.2.0（Node.js 24）
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      # actions/download-artifact v8.0.2（Node.js 24）
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Stage npm packages
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          node npm/scripts/stage.js \
+            --version "${VERSION}" \
+            --dist dist \
+            --out npm-stage
+      - name: Publish npm packages
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 兼容 Granular NPM_TOKEN 与未来 OIDC Trusted Publishing：
+          # 仅在配置了 NPM_TOKEN 时写入临时 userconfig，留空时不写空 _authToken，
+          # 让 Node 24 / npm 11 直接使用 id-token: write 完成 OIDC 鉴权与 provenance 签名。
+          if [ -n "${NPM_TOKEN}" ]; then
+            NPMRC_TMP="${RUNNER_TEMP}/ssh-remote.npmrc"
+            trap 'rm -f "${NPMRC_TMP}"' EXIT
+            umask 077
+            printf '%s\n' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "${NPMRC_TMP}"
+            export NPM_CONFIG_USERCONFIG="${NPMRC_TMP}"
+          fi
+          node npm/scripts/publish.js \
+            --stage npm-stage \
+            --provenance \
+            --registry https://registry.npmjs.org
