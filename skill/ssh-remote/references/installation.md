@@ -33,7 +33,18 @@ Get-Command ssh, scp
    - Windows PowerShell：`(Get-FileHash <archive> -Algorithm SHA256).Hash` 与 `SHA256SUMS` 对应行比对
 4. 解压后将 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入用户 PATH，执行 `ssh-remote version` 验证。
 
-若没有可验证的 Release，使用 Go 安装。
+若没有可验证的 Release，可使用已发布至 npm 的包或 Go 安装。
+
+## 备选：npm 全局安装
+
+需要 Node.js 18+（无需 Go、无 `postinstall` 脚本，通过 `optionalDependencies` 拉取对应平台 Go 静态二进制，支持 macOS / Linux / WSL / Windows 与国内镜像）。仅在目标版本已实际发布至 npm（`@codingox/ssh-remote`）时使用，不要猜测版本号：
+
+```bash
+npm install -g @codingox/ssh-remote
+# 或
+pnpm add -g @codingox/ssh-remote
+ssh-remote version
+```
 
 ## 备选：Go 安装
 
