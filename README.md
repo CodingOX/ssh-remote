@@ -1,78 +1,86 @@
 # ssh-remote
 
-本机 AI Agent 用的 **Skill + Go 薄 CLI**：封装系统 OpenSSH，对 `~/.ssh/config`（Windows 为 `%USERPROFILE%\.ssh\config`）中的 Host 做排障与有限文件操作。支持 macOS、Linux（含 WSL）与原生 Windows；**Windows 环境下优先推荐在 WSL 中按 Linux 使用**以获得完整体验（原生限制见[平台支持与 Windows 限制](#平台支持与-windows-限制)）。
+[![npm version](https://img.shields.io/npm/v/@codingox/ssh-remote?logo=npm&color=cb3837)](https://www.npmjs.com/package/@codingox/ssh-remote)
+[![GitHub Release](https://img.shields.io/github/v/release/CodingOX/ssh-remote?logo=github)](https://github.com/CodingOX/ssh-remote/releases)
+[![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/CodingOX/ssh-remote/blob/main/LICENSE)
 
-- **不是 MCP**（对照开源方案：[`ssh-mcp`](https://github.com/tufantunc/ssh-mcp)、[`ssh-mcp-server`](https://github.com/classfang/ssh-mcp-server)）
-- **文档导航**：[快速上手](docs/quickstart.md) · [Spec 合同](docs/spec/s2-cli-skill.md) · [ADR 决策](docs/adr/)（含 [ADR-0003](docs/adr/0003-no-session-reuse-daily-ops.md)：日常排障不做 Session） · [连接复用说明](docs/notes/connection-reuse-vs-session.md) · [领域词](CONTEXT.md)
+**简体中文** | [English](https://github.com/CodingOX/ssh-remote/blob/main/README.en.md)
 
-## 特性
+面向本机 AI Agent 的 **运维 Skill + Go 薄 CLI**：封装系统原生 OpenSSH，基于你已有的 `~/.ssh/config` 安全执行远端只读排障、受限文件传输与已审脚本运行。
 
-- 复用系统 `ssh` / `scp` 与 `~/.ssh/config`（含跳板、密钥、端口与 `Include`）
-- 同 Host 多次调用复用 **SSH 握手**（`ControlMaster`，仅 macOS / Linux / WSL；原生 Windows 自动关闭），不是交互 Session
-- 7 个子命令：`hosts` · `doctor` · `policy` · `exec`（含 `--stdin`） · `get` · `put` · `version`
-- `stdout` **始终为单个 JSON 对象**并配机器可读退出码，便于 Agent 解析
-- CLI 层强制安全策略：命令黑名单/白名单、只读模式、远端与本机路径保护、超时与大小上限
+## 为什么选择 ssh-remote
 
-## 安装
+相比让 Agent 直接拼裸 `ssh` / `scp` 命令，或常驻一个 SSH MCP Server（如 [`ssh-mcp`](https://github.com/tufantunc/ssh-mcp)、[`ssh-mcp-server`](https://github.com/classfang/ssh-mcp-server)），`ssh-remote` 采用 **Skill + 单二进制薄 CLI** 路线：
 
-**推荐：npm / pnpm 全局安装**（不需要 Go，需要 Node.js 18+，`v0.3.0+` 已正式发布至 npm 并附带 provenance 溯源签名）：
+- **零重复配置**：直接复用系统 `ssh` / `scp` 与 `~/.ssh/config`（含跳板 `ProxyJump`、密钥、端口与 `Include`），不自建 SSH 协议栈，不保存任何密码或私钥。
+- **不占上下文且确定性强**：不是 MCP，不注入长驻 tool schema；每次调用向 `stdout` 输出**单个 JSON 对象**并配机器可读退出码（`0`–`6`），便于 Agent 稳定解析与错误分流。
+- **CLI 层强制安全护栏**：内置高危命令黑名单、只读模式、远端/本机路径隔离、输出与文件大小上限、整体超时清理——规则在二进制层强制执行，而非仅靠提示词约束。
+- **轻量连接复用，非交互 Session**：在 macOS / Linux / WSL 上通过 OpenSSH `ControlMaster` 复用同一 Host 的 SSH 握手加速连续命令，不维护有状态交互 PTY / Session（详见 [ADR-0003](https://github.com/CodingOX/ssh-remote/blob/main/docs/adr/0003-no-session-reuse-daily-ops.md)）。
+
+## 快速开始
+
+### 1. 安装 CLI
+
+**推荐：通过 npm / pnpm 全局安装**（需要 Node.js 18+，无需 Go）：
 
 ```bash
 npm install -g @codingox/ssh-remote
-# 或 pnpm（无 postinstall 脚本，自动通过 optionalDependencies 拉取本机平台静态二进制）
+# 或使用 pnpm
 pnpm add -g @codingox/ssh-remote
+
 ssh-remote version
 ```
 
-> [!NOTE]
-> 主包 `@codingox/ssh-remote` 通过 `optionalDependencies` 按本机平台安装 6 平台预编译 Go 静态二进制子包（macOS / Linux / Windows × amd64 / arm64，不限制 glibc/musl，兼容国内镜像），不含 `postinstall` 脚本。
+> **说明：** 主包 `@codingox/ssh-remote` 通过 `optionalDependencies` 自动拉取对应平台的预编译 Go 静态二进制（macOS / Linux / Windows × amd64 / arm64），**不含 `postinstall` 脚本**、不设 `libc` 限制，兼容国内镜像、`pnpm` 严格模式及 glibc / musl 发行版，并附带 npm provenance 构建溯源认证。
 
-**推荐（无 Node.js 环境）：GitHub Release 预编译二进制**（不需要 Go 与 Node.js）。在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择已发布的 `vMAJOR.MINOR.PATCH`，下载与本机匹配的归档和同页的 `SHA256SUMS`，校验后安装：
+<details>
+<summary>其他安装方式：GitHub Release 预编译归档 / Go 安装 / 源码构建</summary>
+
+#### GitHub Release 预编译二进制（无需 Go 与 Node.js）
+
+在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择已发布的 `vMAJOR.MINOR.PATCH`，下载对应平台的归档与同页 `SHA256SUMS` 并校验：
 
 ```bash
-# 以 v0.3.0、macOS Apple Silicon 为例；版本与平台必须替换为 Release 中实际存在的资产。
+# macOS / Linux / WSL 示例（以 v0.3.0、macOS Apple Silicon 为例；按实际版本与平台替换）
 VERSION=v0.3.0
 PLATFORM=darwin_arm64
 ARCHIVE="ssh-remote_${VERSION}_${PLATFORM}.tar.gz"
 curl -fLO "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/${ARCHIVE}"
 curl -fLO "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/SHA256SUMS"
-grep " ${ARCHIVE}$" SHA256SUMS | shasum -a 256 -c -
+grep " ${ARCHIVE}$" SHA256SUMS | shasum -a 256 -c -    # Linux 使用 sha256sum -c -
 tar -xzf "${ARCHIVE}"
 mkdir -p "${HOME}/.local/bin"
 install -m 0755 "ssh-remote_${VERSION}_${PLATFORM}/ssh-remote" "${HOME}/.local/bin/ssh-remote"
 "${HOME}/.local/bin/ssh-remote" version
 ```
 
-> [!NOTE]
-> Linux 通常使用 `sha256sum -c -` 替代 `shasum -a 256 -c -`。若 `~/.local/bin` 不在 PATH，请自行加入 shell 配置后重开终端。仅下载 Release 页面实际列出的资产，不要猜测版本、平台名或校验和。
-
-Windows PowerShell（若不使用 WSL，选择 Release 中的 `windows_amd64` 或 `windows_arm64` `.zip` 归档）：
-
 ```powershell
+# 原生 Windows PowerShell（选择 windows_amd64 或 windows_arm64 的 .zip 归档）
 $VERSION = "v0.3.0"
 $PLATFORM = "windows_amd64"
 $ARCHIVE = "ssh-remote_${VERSION}_${PLATFORM}.zip"
 Invoke-WebRequest "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/${ARCHIVE}" -OutFile $ARCHIVE
 Invoke-WebRequest "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/SHA256SUMS" -OutFile SHA256SUMS
-(Get-FileHash $ARCHIVE -Algorithm SHA256).Hash   # 与 SHA256SUMS 中对应行核对一致
+(Get-FileHash $ARCHIVE -Algorithm SHA256).Hash   # 与 SHA256SUMS 对应条目核对一致
 Expand-Archive $ARCHIVE -DestinationPath .
 # 将解压出的 ssh-remote.exe 放入 PATH 中的目录，再运行：
 ssh-remote version
 ```
 
-**备选：Go 安装**（需要 Go 1.22+）：
+#### Go 安装（需要 Go 1.22+）
 
 ```bash
 go install github.com/CodingOX/ssh-remote/cmd/ssh-remote@latest
 ssh-remote version
 ```
 
-**固定源码版本构建**（需要 Go 1.22+）：
+#### 固定版本源码构建（需要 Go 1.22+）
 
 ```bash
 git clone https://github.com/CodingOX/ssh-remote.git
 cd ssh-remote
-git checkout <verified-tag-or-commit>
+git checkout v0.3.0
 go build -o bin/ssh-remote ./cmd/ssh-remote
 ./bin/ssh-remote version
 # Windows PowerShell / CMD（需带 .exe 后缀）：
@@ -80,48 +88,65 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 # .\bin\ssh-remote.exe version
 ```
 
-需要本机已安装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请在「可选功能」中启用系统自带 OpenSSH 客户端）。安装后先运行 `ssh-remote doctor <host>`：`result.ssh_binary` 与 `result.scp_binary` 都为 `true` 才满足运行前置条件。
+</details>
 
-> [!TIP]
-> 从零到可用的完整引导（SSH 建密、`policy.toml`、首次验证清单）见 [`docs/quickstart.md`](docs/quickstart.md)。
+> **前置条件：** 本机需已安装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请在「可选功能」中启用系统自带 OpenSSH 客户端）。
 
-## 用法
+### 2. 安装 Agent Skill（可选）
+
+将仓库中的整个 [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) 目录（包含 `SKILL.md` 与 `references/` 下 4 篇参考手册）复制到所用 Agent 的 skills 目录：
+
+- **通用项目级**：`<your-repo>/.agents/skills/ssh-remote/`
+- **Claude Code**：`~/.claude/skills/ssh-remote/`
+- **pi**：`~/.pi/agent/skills/ssh-remote/`
+
+### 3. 首次验证
+
+确认 `~/.ssh/config`（Windows 为 `%USERPROFILE%\.ssh\config`）已配置目标 Host 后，运行：
+
+```bash
+ssh-remote hosts                   # 列出已解析的非通配 Host 别名
+ssh-remote doctor prod-api         # 检查本机 ssh/scp、Host 配置、策略与连通探测
+ssh-remote exec prod-api -- uptime # 执行一条只读命令，确认返回 ok: true
+```
+
+`doctor` 结果中 `result.ssh_binary` 与 `result.scp_binary` 均为 `true` 即满足运行前置条件。从零建密与配置 `policy.toml` 的完整步骤见 [快速上手指南](https://github.com/CodingOX/ssh-remote/blob/main/docs/quickstart.md)。
+
+## 用法与 JSON 合同
+
+### 子命令速查
 
 | 子命令 | 说明 |
 | :--- | :--- |
 | `ssh-remote version` | 输出版本 JSON（不加载 `policy.toml`） |
 | `ssh-remote hosts` | 列出 `~/.ssh/config` 中非通配 Host 别名与寻址字段 |
-| `ssh-remote doctor <host>` | 检查本机 `ssh`/`scp`、Host 解析、策略与可选连通探测 |
+| `ssh-remote doctor <host>` | 检查本机 `ssh` / `scp`、Host 解析、策略与可选连通探测 |
 | `ssh-remote policy` | 输出当前生效策略快照 |
 | `ssh-remote exec <host> -- <command...>` | 远端执行简单命令（`--` 后参数以空格拼接） |
-| `ssh-remote exec <host> --stdin` | 从标准输入原样读取命令，规避本机 shell 引号转义 |
+| `ssh-remote exec <host> --stdin` | 从标准输入原样读取命令，彻底规避本机 shell 引号转义 |
 | `ssh-remote get <host> <remote-path> [local-path]` | 下载远端小文件到本地 |
-| `ssh-remote put <host> <local-path> <remote-path>` | 上传本地小文件到写路径白名单内 |
+| `ssh-remote put <host> <local-path> <remote-path>` | 上传本地小文件到远端写白名单路径内 |
 
-常用示例：
+全局 flag：`--config`、`--policy`、`--timeout`、`--workdir`（支持放在子命令前或后；`exec` 需放在 `--` 之前）。
 
 ```bash
-ssh-remote version
-ssh-remote hosts
-ssh-remote doctor prod-api
-ssh-remote policy
-ssh-remote exec prod-api -- uptime
+# 含引号、SQL、管道或远端变量时，推荐用 --stdin 搭配单引号 heredoc
 ssh-remote exec prod-api --stdin <<'EOF'
 psql -c 'SELECT name FROM pg_available_extensions'
 EOF
-# Windows PowerShell 使用 here-string 管道传入 --stdin：
+
+# Windows PowerShell 对应写法（CLI 自动将 \r\n 归一化为 \n）：
 # @'
 # psql -c 'SELECT name FROM pg_available_extensions'
 # '@ | ssh-remote exec prod-api --stdin
+
 ssh-remote get prod-api /etc/nginx/nginx.conf /tmp/nginx.conf
 ssh-remote put prod-api ./fix.sh /tmp/fix.sh
 ```
 
-全局 flag：`--config`、`--policy`、`--timeout`、`--workdir`（支持放在子命令前或后；`exec` 需放在 `--` 之前）。`exec` 另支持 `--stdin` 从标准输入原样读取命令。
-
 ### JSON 响应与退出码
 
-每次调用向 `stdout` 输出单个 JSON 对象（`stderr` 仅供人类调试，不作为契约）：
+除 `help` / `-h` / `--help` 写 `stderr` 外，所有调用的 `stdout` 均只输出单个 JSON 对象（`stderr` 仅供人类调试，不作为契约）：
 
 ```json
 {
@@ -134,47 +159,71 @@ ssh-remote put prod-api ./fix.sh /tmp/fix.sh
 }
 ```
 
-退出码：`0` 成功 · `1` 参数或本地文件错误（`usage` / `local_fs`） · `2` 策略拒绝（`policy_denied`） · `3` 远端非零退出（`remote_exit`） · `4` 连接失败或超时（`connect` / `timeout`） · `5` 内部错误（`internal`） · `6` 远端文件系统错误（`remote_fs`）。完整字段定义见 [`skill/ssh-remote/references/json-contract.md`](skill/ssh-remote/references/json-contract.md)。
+| 退出码 | `error.code` | 含义 | `retriable` |
+| :---: | :--- | :--- | :---: |
+| `0` | `null` | 执行成功 | `false` |
+| `1` | `usage` / `local_fs` | 参数用法错误或本地文件异常 | `false` |
+| `2` | `policy_denied` | 被安全策略拦截 | `false` |
+| `3` | `remote_exit` | 远端命令返回非零退出码 | `false` |
+| `4` | `connect` / `timeout` | SSH 连接失败或命令/传输超时 | `true` |
+| `5` | `internal` | CLI 或包装层内部错误 | `false` |
+| `6` | `remote_fs` | 已连通但远端路径、权限或文件类型异常 | `false` |
+
+完整字段定义见 [JSON 合同参考](https://github.com/CodingOX/ssh-remote/blob/main/skill/ssh-remote/references/json-contract.md)。
 
 ## 安全策略默认
 
-无配置文件时内置默认即生效：
+无配置文件时内置安全默认即生效，可选配置位于 `~/.config/ssh-remote/policy.toml`（优先读取 `$XDG_CONFIG_HOME/ssh-remote/policy.toml`；Windows 为 `%USERPROFILE%\.config\ssh-remote\policy.toml`），示例见 [`config/policy.example.toml`](https://github.com/CodingOX/ssh-remote/blob/main/config/policy.example.toml)。
 
-| 策略项 | 对应键 | 默认值 / 行为 |
+| 策略项 | 配置键 | 默认值 / 行为 |
 | :--- | :--- | :--- |
 | 超时 | `command_timeout_ms` | `60s`（可被 `--timeout` 覆盖） |
 | 输出上限 | `max_output_bytes` | `stdout` / `stderr` 各 `1 MiB`（超限置 `meta.truncated = true`） |
 | 文件上限 | `max_file_bytes` | `get` / `put` 单文件 `5 MiB` |
 | 命令长度上限 | `max_command_chars` | 单条命令 `5000` 字符 |
-| 只读模式 | `read_only` | `false`；设为 `true` 时拒绝 `put`，`exec` 仅放行冻结只读命令集且禁 shell 控制符 |
-| 命令拦截 | `command_denylist` / `command_allowlist` | 内置高危命令黑名单 + 命令位拦截（`reboot`/`shutdown`/`halt`/`poweroff`/`eval`） |
+| 只读模式 | `read_only` | `false`；设为 `true` 时拒绝 `put`，`exec` 仅放行冻结只读集合且禁 shell 控制符 |
+| 命令拦截 | `command_denylist` / `command_allowlist` | 内置高危命令黑名单 + 命令位硬拦截（`reboot` / `shutdown` / `halt` / `poweroff` / `eval`） |
 | `put` 远端白名单 | `write_allowlist` | `/tmp/`、`~/agent-drop/` |
 | `get` 远端黑名单 | `read_denylist` | `~/.ssh/`、`/etc/shadow`、`authorized_keys`（另硬编码拒读任意 `/.ssh/`） |
 | 本机路径黑名单 | `local_denylist` | `~/.ssh/`（`get` 本机目标另硬编码禁写 `.git/`） |
 
-可选配置文件：`~/.config/ssh-remote/policy.toml`（优先读取 `$XDG_CONFIG_HOME/ssh-remote/policy.toml`；Windows 为 `%USERPROFILE%\.config\ssh-remote\policy.toml`），完整示例见 [`config/policy.example.toml`](config/policy.example.toml)，路径匹配规则见 [`docs/quickstart.md`](docs/quickstart.md) §3。
-
-> [!IMPORTANT]
-> `policy.toml` 采用严格校验（**未知键直接报错**以防拼写静默失效）；所有列表键（`write_allowlist`、`command_denylist`、`command_allowlist`、`read_denylist`、`local_denylist`）均为**覆盖式替换**，自定义时须保留所需默认条目，修改前后可用 `ssh-remote policy` 核对当前生效快照。
+> **重要：** `policy.toml` 采用**严格校验**（未知键直接报错，防拼写静默失效）；所有列表键（`write_allowlist`、`command_denylist`、`command_allowlist`、`read_denylist`、`local_denylist`）均为**覆盖式替换**，自定义时须保留所需默认条目，改完后可用 `ssh-remote policy` 核对当前生效快照。
 
 ## 平台支持与 Windows 限制
 
-- **推荐环境**：macOS、Linux 或 **Windows WSL**（在 WSL 内按 Linux 使用，支持全部特性）。
-  - 在 WSL 中复用 Windows 已有 SSH 配置时，建议将 `C:\Users\<用户名>\.ssh\` 下的 `config` 与密钥**复制到 WSL 的 `~/.ssh/`**，去除 CRLF（`sed -i 's/\r$//' ~/.ssh/config`）并设置 `chmod 700 ~/.ssh && chmod 600 ~/.ssh/config ~/.ssh/id_*`；不要直接软链接或指向 `/mnt/c/...` 下的私钥（默认 `0777` 权限会被 OpenSSH 拒绝）。
-- **原生 Windows 支持状态**：核心子命令（`hosts`、`doctor`、`policy`、`exec`、`get`、`put`、`version`）、JSON 合同与安全策略均可用，但存在以下**明确不支持或受限项**：
-  1. **不支持 `ControlMaster` 握手复用**：Windows 系统自带 OpenSSH（Win32-OpenSSH）不支持 Unix domain socket 连接复用，CLI 会在 Windows 上自动关闭（`doctor` 中 `mux_enabled` 恒为 `false`）。每次调用都会重新走完整 SSH 握手与跳板，高频连续调用耗时高于 Linux / macOS / WSL。
-  2. **不支持整棵子进程树超时清理**：Windows 无 POSIX `Setpgid` 进程组，命令超时时仅强杀主 `ssh.exe` / `scp.exe` 进程；若配置了 `ProxyJump`，衍生的跳板子进程可能短暂残留。
-  3. **不支持 Windows 作为远端目标机**：本工具仅针对远端 Linux / POSIX 主机（内部依赖远端 `$HOME`、`stat`、`mkdir -p`、POSIX 单引号等命令）。
-  4. **仅保证兼容 Windows 系统自带 OpenSSH 客户端**：请确保 `PATH` 中优先命中 `C:\Windows\System32\OpenSSH`；若命中 Git Bash / MSYS2 的 `scp`，传入 `C:\...` 盘符路径可能被误判为远程主机名。
-  5. **Shell 语法与伪终端差异**：PowerShell 无 `<<'EOF'`，需用 `@'...'@ | ssh-remote exec <host> --stdin`（CLI 会自动将 `\r\n` 归一化为 `\n`）；在 Git Bash（mintty）下直接裸跑 `--stdin`（不接管道/重定向）会阻塞等待输入而非立即报 usage 错误。
+Windows 环境下**优先推荐在 WSL 中按 Linux 使用**以获得完整体验。
 
-## Skill
+| 环境 | 核心命令与安全策略 | `ControlMaster` 握手复用 | 进程组整树超时清理 |
+| :--- | :---: | :---: | :---: |
+| macOS（arm64 / amd64） | 支持 | 支持 | 支持 |
+| Linux / Windows WSL（arm64 / amd64） | 支持 | 支持 | 支持 |
+| 原生 Windows（amd64 / arm64） | 支持 | 不支持（自动关闭） | 仅强杀主进程 |
 
-入口：[`skill/ssh-remote/SKILL.md`](skill/ssh-remote/SKILL.md)（配套 `references/` 下的安装、配置、JSON 合同与安全传输 4 篇参考手册）。
+<details>
+<summary>查看 WSL SSH 配置迁移建议与原生 Windows 详细限制</summary>
 
-安装方式：将**整个 `skill/ssh-remote/` 目录**（含 `references/`）复制到所用 Agent 的 skills 目录（例如 pi 为 `~/.pi/agent/skills/ssh-remote/`，或放入对应项目的 skills 目录）。
+- **在 WSL 中复用 Windows 已有 SSH 配置**：建议将 `C:\Users\<用户名>\.ssh\` 下的 `config` 与密钥**复制到 WSL 的 `~/.ssh/`**，去除 CRLF（`sed -i 's/\r$//' ~/.ssh/config`）并设置 `chmod 700 ~/.ssh && chmod 600 ~/.ssh/config ~/.ssh/id_*`；不要直接软链接或指向 `/mnt/c/...` 下的私钥（默认 `0777` 权限会被 OpenSSH 拒绝）。
+- **原生 Windows 明确不支持或受限项**：
+  1. **不支持 `ControlMaster` 握手复用**：Win32-OpenSSH 不支持 Unix domain socket 连接复用，CLI 在 Windows 上自动关闭（`doctor` 中 `mux_enabled` 恒为 `false`），每次调用会重新走完整握手与跳板。
+  2. **不支持整棵子进程树超时清理**：Windows 无 POSIX `Setpgid` 进程组，命令超时时仅强杀主 `ssh.exe` / `scp.exe` 进程；配置了 `ProxyJump` 时衍生的跳板子进程可能短暂残留。
+  3. **不支持 Windows 作为远端目标机**：本工具仅面向远端 Linux / POSIX 主机（内部依赖远端 `$HOME`、`stat`、`mkdir -p` 与 POSIX 单引号等）。
+  4. **仅保证兼容 Windows 系统自带 OpenSSH 客户端**：请确保 `PATH` 优先命中 `C:\Windows\System32\OpenSSH`；若命中 Git Bash / MSYS2 的 `scp`，传入 `C:\...` 盘符路径可能被误判为远程主机名。
+  5. **Shell 语法与伪终端差异**：PowerShell 无 `<<'EOF'`，请改用 `@'...'@ | ssh-remote exec <host> --stdin`（CLI 会自动将 `\r\n` 归一化为 `\n`）；在 Git Bash（mintty）下裸跑 `--stdin`（不接管道/重定向）会阻塞等待输入而非立即报 `usage` 错误。
 
-## 项目结构
+</details>
+
+## 开发与文档导航
+
+| 文档 | 内容 |
+| :--- | :--- |
+| [快速上手](https://github.com/CodingOX/ssh-remote/blob/main/docs/quickstart.md) | SSH 建密、`policy.toml` 配置、路径匹配规则与首次验证清单 |
+| [Spec 合同](https://github.com/CodingOX/ssh-remote/blob/main/docs/spec/s2-cli-skill.md) | S2 可验收契约基线与二期规划（`internal/audit/` 接入、目录递归传输等） |
+| [ADR 架构决策](https://github.com/CodingOX/ssh-remote/tree/main/docs/adr) | 为什么用薄 CLI 封装系统 OpenSSH、JSON 合同与不做交互 Session |
+| [连接复用说明](https://github.com/CodingOX/ssh-remote/blob/main/docs/notes/connection-reuse-vs-session.md) | OpenSSH `ControlMaster` 握手复用 vs 交互 Session 辨析 |
+| [领域术语](https://github.com/CodingOX/ssh-remote/blob/main/CONTEXT.md) | 项目统一领域词表 |
+
+<details>
+<summary>项目目录结构与本地测试命令</summary>
 
 ```text
 cmd/ssh-remote/     CLI 入口与 flag 解析
@@ -192,17 +241,17 @@ npm/                @codingox/ssh-remote 多平台 npm 包装壳、组装/发布
 skill/              可安装的 Agent Skill（SKILL.md + references/）
 ```
 
-## 测试
-
 ```bash
+# 运行 Go 与 Node 全量单测
 go test ./...
 node --test npm/test/*.test.js
+
+# 在 macOS / Linux 上校验 Windows 交叉编译测试
+GOOS=windows GOARCH=amd64 go test -exec=true ./...
 ```
 
-## 二期
-
-`internal/audit/` 接入 CLI 主流程、目录递归传输等见 [Spec §11](docs/spec/s2-cli-skill.md)。交互 Session 不在本产品范围，见 [ADR-0003](docs/adr/0003-no-session-reuse-daily-ops.md)。
+</details>
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/CodingOX/ssh-remote/blob/main/LICENSE)
