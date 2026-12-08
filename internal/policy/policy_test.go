@@ -494,6 +494,8 @@ func TestCheckReadOnlyCommandDeniesShellControlChars(t *testing.T) {
 		"ls && rm -rf /",
 		"echo $(whoami)",
 		"cat `file`",
+		"ls\nrm -rf /tmp/x",
+		"ls\rrm -rf /tmp/x",
 	} {
 		if err := p.CheckReadOnlyCommand(c); err == nil {
 			t.Fatalf("expected deny for shell control in %q", c)

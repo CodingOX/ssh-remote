@@ -205,10 +205,10 @@ func checkReadOnlyCommand(cmd string) error {
 	if cmd == "" {
 		return fmt.Errorf("read-only mode: empty command")
 	}
-	// 只读面禁止管道、替换、链式执行等 shell 控制结构
+	// 只读面禁止管道、替换、链式执行与多行换行等 shell 控制结构
 	for _, ch := range cmd {
 		switch ch {
-		case ';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}':
+		case ';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\n', '\r':
 			return fmt.Errorf("read-only mode: shell control character %q not allowed", string(ch))
 		}
 	}

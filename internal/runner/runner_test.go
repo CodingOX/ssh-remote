@@ -32,6 +32,24 @@ func TestWrapWorkdir(t *testing.T) {
 	if WrapWorkdir("", "true") != "true" {
 		t.Fatal("empty workdir")
 	}
+
+	// 多行命令须用 POSIX 命令组包裹，避免 cd 失败后后续行仍在错误目录继续执行。
+	multi := WrapWorkdir("/var/log", "ls -la\ntail -n 20 app.log")
+	wantMulti := "cd -- '/var/log' && {\nls -la\ntail -n 20 app.log\n}"
+	if multi != wantMulti {
+		t.Fatalf("multiline got %q want %q", multi, wantMulti)
+	}
+	if runtime.GOOS != "windows" {
+		badDir := filepath.Join(t.TempDir(), "does-not-exist")
+		wrapped := WrapWorkdir(badDir, "echo first\necho second")
+		out, err := exec.Command("sh", "-c", wrapped).CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit when workdir missing, output=%q", string(out))
+		}
+		if strings.Contains(string(out), "second") {
+			t.Fatalf("second line must not execute after cd failure, output=%q", string(out))
+		}
+	}
 }
 
 func TestSSHBaseArgsIncludesConnectTimeout(t *testing.T) {

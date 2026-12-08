@@ -317,10 +317,14 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
-// WrapWorkdir 生成：cd -- <dir> && <cmd>
+// WrapWorkdir 生成：cd -- <dir> && <cmd>。
+// 若命令含换行，用 POSIX 命令组 `{ ... }` 包裹，避免 cd 失败后后续行仍在错误目录执行。
 func WrapWorkdir(workdir, command string) string {
 	if workdir == "" {
 		return command
+	}
+	if strings.ContainsAny(command, "\r\n") {
+		return "cd -- " + ShellQuote(workdir) + " && {\n" + command + "\n}"
 	}
 	return "cd -- " + ShellQuote(workdir) + " && " + command
 }
