@@ -16,6 +16,9 @@
   - macOS / Linux：`go build -o bin/ssh-remote ./cmd/ssh-remote`
   - Windows PowerShell：`go build -o bin/ssh-remote.exe ./cmd/ssh-remote`
   - 带版本号构建（对齐 `.github/workflows/release.yml`）：`go build -trimpath -ldflags "-s -w -X github.com/CodingOX/ssh-remote/internal/version.Version=vX.Y.Z" -o bin/ssh-remote ./cmd/ssh-remote`
+- 本地 npm 6+1 组装与干跑演练（基于 `dist/` 中的 6 平台归档）：
+  - `node npm/scripts/stage.js --version vX.Y.Z --dist dist --out npm-stage`
+  - `node npm/scripts/publish.js --stage npm-stage --dry-run --skip-exists-check`
 
 ## 架构、安全与跨平台红线
 
@@ -33,10 +36,12 @@
 - **增改 `policy.toml` 键**：须同步 `internal/policy/policy.go`（`Policy` 结构体 + `allowed` 严格白名单 + `Load` 赋值）、`internal/app/app.go`（`policySnapshot`）、`config/policy.example.toml`、`skill/ssh-remote/references/configuration.md` 与 `docs/quickstart.md`。
 - **增改子命令、flag、JSON 字段或退出码**：须同步 `cmd/ssh-remote/main.go`（含 `helpText()`）、`skill/ssh-remote/SKILL.md`、`skill/ssh-remote/references/json-contract.md` 与 `README.md`。
 - **增改 npm 平台矩阵或包 Scope**：须同步 `npm/ssh-remote/package.json`、`npm/ssh-remote/bin/ssh-remote.js` 与 `npm/scripts/platforms.js`（由 `npm/test/wrapper.test.js` 强校验一致性）。
+- **同步外部 Skill 副本**：改动 `skill/ssh-remote/` 后，若需同步到外部 Skill 仓库（如 `skills-hub`）或本机 `.gemini/config/skills/ssh-remote`，**只能按文件增量同步**，严禁整目录覆盖以免冲掉外部定制规则。
 - **文档锚点**：`docs/quickstart.md` 跨文档引用了 `README.md#平台支持与-windows-限制`，修改 `README.md` 该标题时须保留或同步更新锚点。
 
 ## 发布与 Git 约定
 
 - 仓库远端仅 `origin`（GitHub `CodingOX/ssh-remote`）。
-- 推送 `v*` tag 会触发 `.github/workflows/release.yml`（`ubuntu-latest` + `windows-latest` 单测、6 平台 GitHub Release 及 `@codingox/ssh-remote` 6+1 npm 包发布），Tag **必须**严格匹配 `^v[0-9]+\.[0-9]+\.[0-9]+$`。
+- 推送 `v*` tag 会触发 `.github/workflows/release.yml`（`ubuntu-latest` Go+Node 单测、`windows-latest` Go 单测、6 平台 GitHub Release 及 `@codingox/ssh-remote` 6+1 npm 包发布），Tag **必须**严格匹配 `^v[0-9]+\.[0-9]+\.[0-9]+$`。
+- **npm 发布鉴权与顺序护栏**：`v0.3.0` 起已发布主包 `@codingox/ssh-remote` 与 6 个平台子包（无 `postinstall`、无 `libc` 限制、启用 `--provenance --access public`）。`publish-npm` Job 仅在仓库存在 `NPM_TOKEN` Secret 时写入临时 `NPM_CONFIG_USERCONFIG`；给 7 个包绑定 GitHub Actions OIDC Trusted Publishing（`CodingOX/ssh-remote` + `release.yml`）并删除 `NPM_TOKEN` 后，零改动自动切为无长期密钥的 OIDC 发布。`npm/scripts/publish.js` 强制先发 6 子包后发主包，且内置 `npm view` 幂等跳过与失败即止保护。
 - 切勿提交本地构建产物 `bin/`、`dist/`、`npm-stage/`、`*.exe`、`policy.local.toml` 及任何 SSH 私钥文件（见 `.gitignore`）。

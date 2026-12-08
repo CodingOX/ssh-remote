@@ -5,11 +5,7 @@ Skill 的前置条件都在这里落地。
 
 ## 1. 安装 CLI
 
-**方式 A：GitHub Release 预编译二进制**（不需要 Go）
-
-在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择实际已发布的 `vMAJOR.MINOR.PATCH`，下载匹配平台的归档与 `SHA256SUMS`；校验通过后将归档中的 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入 PATH。资产名为 `ssh-remote_<version>_<darwin|linux>_<amd64|arm64>.tar.gz` 或 `ssh-remote_<version>_windows_<amd64|arm64>.zip`。macOS 使用 `shasum -a 256 -c -`，Linux 使用 `sha256sum -c -`，Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256` 校验。不得猜测版本、资产名或校验和。
-
-**方式 B：npm / pnpm 全局安装**（不需要 Go，需要 Node.js 18+）
+**方式 A：npm / pnpm 全局安装（推荐）**（不需要 Go，需要 Node.js 18+）
 
 ```bash
 npm install -g @codingox/ssh-remote
@@ -17,7 +13,11 @@ npm install -g @codingox/ssh-remote
 ssh-remote version
 ```
 
-通过 `optionalDependencies` 按本机平台拉取 6 平台预编译 Go 静态二进制，无 `postinstall` 脚本，兼容国内镜像与 glibc/musl。**仅在对应正式版本实际发布至 npm 后可用**（首次 npm 发版前请使用方式 A、C 或 D）。
+通过 `optionalDependencies` 按本机平台拉取 6 平台预编译 Go 静态二进制（`v0.3.0+` 已正式发布至 npm 并带 provenance 溯源签名），无 `postinstall` 脚本，兼容国内镜像与 glibc/musl。
+
+**方式 B：GitHub Release 预编译二进制**（不需要 Go 与 Node.js）
+
+在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择实际已发布的 `vMAJOR.MINOR.PATCH`，下载匹配平台的归档与 `SHA256SUMS`；校验通过后将归档中的 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入 PATH。资产名为 `ssh-remote_<version>_<darwin|linux>_<amd64|arm64>.tar.gz` 或 `ssh-remote_<version>_windows_<amd64|arm64>.zip`。macOS 使用 `shasum -a 256 -c -`，Linux 使用 `sha256sum -c -`，Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256` 校验。不得猜测版本、资产名或校验和。
 
 **方式 C：Go 安装**（需要 Go 1.22+）
 
@@ -37,7 +37,7 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 # Windows 需带 .exe 后缀：go build -o bin/ssh-remote.exe ./cmd/ssh-remote
 ```
 
-前置：本机已装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请启用系统自带 OpenSSH 客户端）。安装后先执行 `ssh-remote doctor <host>`；只有 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 与 npm 包构建发布；首次成功发布前，请使用方式 C 或 D。
+前置：本机已装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请启用系统自带 OpenSSH 客户端）。安装后先执行 `ssh-remote doctor <host>`；只有 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 与 npm（`@codingox/ssh-remote` 6+1 包）自动构建发布。
 
 ## 2. 建立 SSH（一次性）
 

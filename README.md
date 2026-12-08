@@ -15,11 +15,23 @@
 
 ## 安装
 
-**推荐：GitHub Release 预编译二进制**（不需要 Go）。在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择已发布的 `vMAJOR.MINOR.PATCH`，下载与本机匹配的归档和同页的 `SHA256SUMS`，校验后安装：
+**推荐：npm / pnpm 全局安装**（不需要 Go，需要 Node.js 18+，`v0.3.0+` 已正式发布至 npm 并附带 provenance 溯源签名）：
 
 ```bash
-# 以 v0.2.0、macOS Apple Silicon 为例；版本与平台必须替换为 Release 中实际存在的资产。
-VERSION=v0.2.0
+npm install -g @codingox/ssh-remote
+# 或 pnpm（无 postinstall 脚本，自动通过 optionalDependencies 拉取本机平台静态二进制）
+pnpm add -g @codingox/ssh-remote
+ssh-remote version
+```
+
+> [!NOTE]
+> 主包 `@codingox/ssh-remote` 通过 `optionalDependencies` 按本机平台安装 6 平台预编译 Go 静态二进制子包（macOS / Linux / Windows × amd64 / arm64，不限制 glibc/musl，兼容国内镜像），不含 `postinstall` 脚本。
+
+**推荐（无 Node.js 环境）：GitHub Release 预编译二进制**（不需要 Go 与 Node.js）。在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择已发布的 `vMAJOR.MINOR.PATCH`，下载与本机匹配的归档和同页的 `SHA256SUMS`，校验后安装：
+
+```bash
+# 以 v0.3.0、macOS Apple Silicon 为例；版本与平台必须替换为 Release 中实际存在的资产。
+VERSION=v0.3.0
 PLATFORM=darwin_arm64
 ARCHIVE="ssh-remote_${VERSION}_${PLATFORM}.tar.gz"
 curl -fLO "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/${ARCHIVE}"
@@ -37,7 +49,7 @@ install -m 0755 "ssh-remote_${VERSION}_${PLATFORM}/ssh-remote" "${HOME}/.local/b
 Windows PowerShell（若不使用 WSL，选择 Release 中的 `windows_amd64` 或 `windows_arm64` `.zip` 归档）：
 
 ```powershell
-$VERSION = "v0.2.0"
+$VERSION = "v0.3.0"
 $PLATFORM = "windows_amd64"
 $ARCHIVE = "ssh-remote_${VERSION}_${PLATFORM}.zip"
 Invoke-WebRequest "https://github.com/CodingOX/ssh-remote/releases/download/${VERSION}/${ARCHIVE}" -OutFile $ARCHIVE
@@ -47,19 +59,6 @@ Expand-Archive $ARCHIVE -DestinationPath .
 # 将解压出的 ssh-remote.exe 放入 PATH 中的目录，再运行：
 ssh-remote version
 ```
-
-**备选：npm / pnpm 全局安装**（不需要 Go，需要 Node.js 18+）：
-
-```bash
-# 需在首个包含 npm 产物的正式版本（如 v0.3.0+）实际发布至 npm 后使用
-npm install -g @codingox/ssh-remote
-# 或 pnpm（无 postinstall 脚本，自动通过 optionalDependencies 拉取本机平台静态二进制）
-pnpm add -g @codingox/ssh-remote
-ssh-remote version
-```
-
-> [!NOTE]
-> 主包 `@codingox/ssh-remote` 通过 `optionalDependencies` 按本机平台安装 6 平台预编译 Go 静态二进制子包（macOS / Linux / Windows × amd64 / arm64，不限制 glibc/musl，兼容国内镜像）；不含 `postinstall` 脚本。若目标版本尚未发布至 npm，请使用 GitHub Release 预编译二进制或 Go 安装。
 
 **备选：Go 安装**（需要 Go 1.22+）：
 
@@ -130,7 +129,7 @@ ssh-remote put prod-api ./fix.sh /tmp/fix.sh
   "action": "exec",
   "retriable": false,
   "error": null,
-  "meta": { "version": "v0.2.0", "host": "prod-api", "timeout_ms": 60000 },
+  "meta": { "version": "v0.3.0", "host": "prod-api", "timeout_ms": 60000 },
   "result": { "command": "uptime", "exit_code": 0, "stdout": "...", "stderr": "", "workdir": null }
 }
 ```

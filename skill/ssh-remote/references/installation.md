@@ -17,10 +17,21 @@ Get-Command ssh, scp
 
 缺失时请用户按其操作系统安装 OpenSSH（Windows 10/11 可在「可选功能」中启用 OpenSSH 客户端）。不要猜测 Release URL、资产名或校验和，也不要使用 `curl | sh`。
 
-## 优先：正式 Release 二进制
+## 优先：npm 全局安装
+
+本机有 Node.js 18+ 时最快（无需 Go、无 `postinstall` 脚本，通过 `optionalDependencies` 拉取对应平台 Go 静态二进制，支持 macOS / Linux / WSL / Windows 与国内镜像；`@codingox/ssh-remote` `v0.3.0+` 已正式发布并带 provenance 溯源签名）：
+
+```bash
+npm install -g @codingox/ssh-remote
+# 或
+pnpm add -g @codingox/ssh-remote
+ssh-remote version
+```
+
+## 备选（无 Node.js）：正式 Release 二进制
 
 1. 在 `https://github.com/CodingOX/ssh-remote/releases` 确认用户指定的 Release 存在。
-2. 从该 Release 页面选择与平台匹配的实际资产（若旧版 Release 尚未提供 Windows 资产，请跳至「Go 安装」或「固定版本构建」）：
+2. 从该 Release 页面选择与平台匹配的实际资产（若旧版 Release 尚未提供 Windows 资产，请跳至「npm 全局安装」「Go 安装」或「固定版本构建」）：
    - macOS Apple Silicon：`ssh-remote_<version>_darwin_arm64.tar.gz`
    - macOS Intel：`ssh-remote_<version>_darwin_amd64.tar.gz`
    - Linux x86_64：`ssh-remote_<version>_linux_amd64.tar.gz`
@@ -33,18 +44,7 @@ Get-Command ssh, scp
    - Windows PowerShell：`(Get-FileHash <archive> -Algorithm SHA256).Hash` 与 `SHA256SUMS` 对应行比对
 4. 解压后将 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入用户 PATH，执行 `ssh-remote version` 验证。
 
-若没有可验证的 Release，可使用已发布至 npm 的包或 Go 安装。
-
-## 备选：npm 全局安装
-
-需要 Node.js 18+（无需 Go、无 `postinstall` 脚本，通过 `optionalDependencies` 拉取对应平台 Go 静态二进制，支持 macOS / Linux / WSL / Windows 与国内镜像）。仅在目标版本已实际发布至 npm（`@codingox/ssh-remote`）时使用，不要猜测版本号：
-
-```bash
-npm install -g @codingox/ssh-remote
-# 或
-pnpm add -g @codingox/ssh-remote
-ssh-remote version
-```
+若没有可验证的 Release 且本机无 Node.js，使用 Go 安装。
 
 ## 备选：Go 安装
 
