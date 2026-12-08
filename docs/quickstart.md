@@ -1,13 +1,13 @@
 # 快速上手（Quickstart）
 
-从零到能用的完整引导：**安装 CLI → 检查本机 OpenSSH → 建立 SSH → 建立 policy.toml → 首次验证**。仅支持 macOS 与 Linux；**不支持 Windows**。WSL 内的 Linux 环境按 Linux 使用。
+从零到能用的完整引导：**安装 CLI → 检查本机 OpenSSH → 建立 SSH → 建立 policy.toml → 首次验证**。支持 macOS、Linux（含 WSL）与原生 Windows；**Windows 环境下优先推荐在 WSL 中按 Linux 使用**（原生 Windows 限制见 [`README.md`](../README.md#平台支持与-windows-限制)）。
 Skill 的前置条件都在这里落地。
 
 ## 1. 安装 CLI
 
 **方式 A：GitHub Release 预编译二进制**（不需要 Go）
 
-在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择实际已发布的 `vMAJOR.MINOR.PATCH`，下载匹配平台的归档与 `SHA256SUMS`；校验通过后将归档中的 `ssh-remote` 放入 PATH。资产名为 `ssh-remote_<version>_<darwin|linux>_<amd64|arm64>.tar.gz`。macOS 使用 `shasum -a 256 -c -`，Linux 使用 `sha256sum -c -` 校验。不得猜测版本、资产名或校验和。
+在 [Releases](https://github.com/CodingOX/ssh-remote/releases) 选择实际已发布的 `vMAJOR.MINOR.PATCH`，下载匹配平台的归档与 `SHA256SUMS`；校验通过后将归档中的 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入 PATH。资产名为 `ssh-remote_<version>_<darwin|linux>_<amd64|arm64>.tar.gz` 或 `ssh-remote_<version>_windows_<amd64|arm64>.zip`。macOS 使用 `shasum -a 256 -c -`，Linux 使用 `sha256sum -c -`，Windows PowerShell 使用 `Get-FileHash -Algorithm SHA256` 校验。不得猜测版本、资产名或校验和。
 
 **方式 B：Go 安装**（需要 Go 1.22+）
 
@@ -24,9 +24,10 @@ cd ssh-remote
 git checkout <verified-tag-or-commit>
 go build -o bin/ssh-remote ./cmd/ssh-remote
 ./bin/ssh-remote version
+# Windows 需带 .exe 后缀：go build -o bin/ssh-remote.exe ./cmd/ssh-remote
 ```
 
-前置：本机已装 OpenSSH 客户端（`ssh`、`scp`）。安装后先执行 `ssh-remote doctor <host>`；只有 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 构建；首次成功发布前，请使用方式 B 或 C。
+前置：本机已装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请启用系统自带 OpenSSH 客户端）。安装后先执行 `ssh-remote doctor <host>`；只有 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 构建；首次成功发布前，请使用方式 B 或 C。
 
 ## 2. 建立 SSH（一次性）
 
@@ -82,6 +83,7 @@ CLI 内置安全默认（超时 60s、put 白名单 `/tmp/` 与 `~/agent-drop/` 
 ```bash
 cp config/policy.example.toml ~/.config/ssh-remote/policy.toml
 # 或尊重 XDG：$XDG_CONFIG_HOME/ssh-remote/policy.toml
+# Windows 默认路径：%USERPROFILE%\.config\ssh-remote\policy.toml
 ```
 
 ### 3.2 按需修改

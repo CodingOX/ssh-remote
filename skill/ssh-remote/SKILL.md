@@ -17,7 +17,7 @@ description: >
 3. 命令缺失时，读取 [references/installation.md](references/installation.md)。
 4. Host 缺失、连接失败或需要调整策略时，读取 [references/configuration.md](references/configuration.md)。
 
-目标机应已由用户配置在 `~/.ssh/config` 中；认证、跳板和主机密钥校验由系统 OpenSSH 处理。
+目标机应已由用户配置在 `~/.ssh/config`（Windows 为 `%USERPROFILE%\.ssh\config`）中；认证、跳板和主机密钥校验由系统 OpenSSH 处理。Windows 用户优先推荐使用 WSL（按 Linux 运行以获得 `ControlMaster` 握手复用）。
 
 ## 日常工作流
 
@@ -62,6 +62,14 @@ description: >
 ssh-remote exec prod-api --stdin <<'EOF'
 psql -c 'SELECT name FROM pg_available_extensions'
 EOF
+```
+
+Windows PowerShell 使用 here-string 管道传入 `--stdin`（CLI 会自动将 `\r\n` 归一化为 `\n`）：
+
+```powershell
+@'
+psql -c 'SELECT name FROM pg_available_extensions'
+'@ | ssh-remote exec prod-api --stdin
 ```
 
 `--stdin` 会按原文把命令送进 `policy` 校验与 `ssh`（仍受黑名单、`read_only`、`max_command_chars` 约束，且 `read_only=true` 禁止控制符与多行命令）。复杂多步改动或需要人工审阅的长脚本，仍走「本机审阅 → `put` 到允许路径 → `exec`」。

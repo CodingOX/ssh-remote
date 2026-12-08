@@ -28,7 +28,7 @@
 | 角色×环境策略矩阵 / 人机审批流 | 不做 ssh-mcp 级 policy engine |
 | 模式 β 人终审暂存区 | 有限写 = 模式 α（白名单内可 put，随后可 exec） |
 | NPM 分发壳 | 二期；本 Spec 不定义 package.json |
-| Windows | 不支持；不构建或发布 Windows 二进制。WSL 内的 Linux 环境按 Linux 处理 |
+| Windows 远端目标机 / 原生 mux | 现已支持原生 Windows 客户端（自动禁用 `ControlMaster` 与进程组清理，优先推荐 WSL），仍不支持 Windows 作为被连目标机 |
 
 ---
 

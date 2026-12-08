@@ -1,24 +1,37 @@
 # 安装 ssh-remote
 
-仅在 `command -v ssh-remote` 无输出时读取本文件。先确认系统 OpenSSH 客户端存在：
+仅在未找到 `ssh-remote` 可执行文件时（macOS/Linux：`command -v ssh-remote`；Windows PowerShell：`Get-Command ssh-remote -ErrorAction SilentlyContinue`；CMD：`where ssh-remote`）读取本文件。Windows 用户优先推荐在 WSL 中按 Linux 安装运行以获得 `ControlMaster` 握手复用。
+
+先确认系统 OpenSSH 客户端存在：
 
 ```bash
+# macOS / Linux / WSL
 command -v ssh
 command -v scp
 ```
 
-缺失时请用户按其操作系统安装 OpenSSH。不要猜测 Release URL、资产名或校验和，也不要使用 `curl | sh`。
+```powershell
+# 原生 Windows PowerShell（推荐使用系统自带 OpenSSH：C:\Windows\System32\OpenSSH）
+Get-Command ssh, scp
+```
+
+缺失时请用户按其操作系统安装 OpenSSH（Windows 10/11 可在「可选功能」中启用 OpenSSH 客户端）。不要猜测 Release URL、资产名或校验和，也不要使用 `curl | sh`。
 
 ## 优先：正式 Release 二进制
 
 1. 在 `https://github.com/CodingOX/ssh-remote/releases` 确认用户指定的 Release 存在。
-2. 从该 Release 页面选择与平台匹配的实际资产：
+2. 从该 Release 页面选择与平台匹配的实际资产（若旧版 Release 尚未提供 Windows 资产，请跳至「Go 安装」或「固定版本构建」）：
    - macOS Apple Silicon：`ssh-remote_<version>_darwin_arm64.tar.gz`
    - macOS Intel：`ssh-remote_<version>_darwin_amd64.tar.gz`
    - Linux x86_64：`ssh-remote_<version>_linux_amd64.tar.gz`
    - Linux ARM64：`ssh-remote_<version>_linux_arm64.tar.gz`
-3. 同时下载该 Release 附带的 `SHA256SUMS`，仅校验实际选择的归档：macOS 使用 `shasum -a 256 -c -`，Linux 使用 `sha256sum -c -`。
-4. 解压后将 `ssh-remote` 放入用户 PATH，执行 `ssh-remote version` 验证。
+   - Windows x86_64：`ssh-remote_<version>_windows_amd64.zip`
+   - Windows ARM64：`ssh-remote_<version>_windows_arm64.zip`
+3. 同时下载该 Release 附带的 `SHA256SUMS`，仅校验实际选择的归档：
+   - macOS：`shasum -a 256 -c -`
+   - Linux / WSL：`sha256sum -c -`
+   - Windows PowerShell：`(Get-FileHash <archive> -Algorithm SHA256).Hash` 与 `SHA256SUMS` 对应行比对
+4. 解压后将 `ssh-remote`（Windows 为 `ssh-remote.exe`）放入用户 PATH，执行 `ssh-remote version` 验证。
 
 若没有可验证的 Release，使用 Go 安装。
 
@@ -30,7 +43,7 @@ command -v scp
 go install github.com/CodingOX/ssh-remote/cmd/ssh-remote@latest
 ```
 
-安装后仍找不到命令时，将 `$(go env GOBIN)`（非空时）或 `$(go env GOPATH)/bin` 加入 shell 的 `PATH`，重开终端后验证：
+安装后仍找不到命令时，将 `go env GOBIN`（非空时）或 `go env GOPATH` 下的 `bin` 目录加入 `PATH`，重开终端后验证：
 
 ```bash
 ssh-remote version
@@ -44,6 +57,12 @@ ssh-remote version
 git clone https://github.com/CodingOX/ssh-remote.git
 cd ssh-remote
 git checkout <verified-tag-or-commit>
+# macOS / Linux / WSL：
 go build -o bin/ssh-remote ./cmd/ssh-remote
 ./bin/ssh-remote version
+# 原生 Windows PowerShell / CMD（必须带 .exe 后缀）：
+# go build -o bin/ssh-remote.exe ./cmd/ssh-remote
+# .\bin\ssh-remote.exe version
 ```
+
+> **原生 Windows 兼容提示**：CLI 在 Windows 上会自动关闭 `ControlMaster` 握手复用（`doctor` 中 `mux_enabled` 恒为 `false`，无需也无法在 `policy.toml` 中配置），且超时仅终止主 `ssh.exe`/`scp.exe` 进程。若需完整复用体验，请改用 WSL。

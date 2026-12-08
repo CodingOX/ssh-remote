@@ -18,7 +18,7 @@ ssh-remote doctor <host>
 
 ## policy.toml
 
-配置路径为 `~/.config/ssh-remote/policy.toml`。没有该文件时，CLI 使用内置安全默认值。
+配置路径为 `~/.config/ssh-remote/policy.toml`（Windows 为 `%USERPROFILE%\.config\ssh-remote\policy.toml`）。没有该文件时，CLI 使用内置安全默认值。
 
 `write_allowlist`、`read_denylist` 和 `local_denylist` 是覆盖式配置：一旦声明，就必须显式保留仍需使用的默认条目。改动前先运行 `ssh-remote policy` 记录当前快照，改动后再次运行确认生效。
 

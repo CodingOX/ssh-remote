@@ -14,6 +14,6 @@
 **Consequences:**
 
 - 必须依赖本机系统 OpenSSH 客户端（`ssh`、`scp`）；运行前通过 `ssh-remote doctor <host>` 的 `ssh_binary` 与 `scp_binary` 字段确认
-- 仅支持 macOS 与 Linux；**不支持 Windows**。WSL 内的 Linux 环境按 Linux 处理
+- 支持 macOS、Linux（含 WSL）与原生 Windows；Windows 优先推荐在 WSL 内按 Linux 使用（原生 Windows 不支持 `ControlMaster` 握手复用与 POSIX 进程组超时清理，CLI 会自动降级关闭）
 - JSON 输出合同与 exit code 语义成为 Agent 集成的稳定面，换语言或加 NPM 壳时不应破坏
 - 不提供交互 PTY / 长驻会话；有状态工作流由多次 `exec` 与远端路径约定完成
