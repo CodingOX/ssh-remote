@@ -34,9 +34,25 @@ jobs:
           fi
           go test ./...
 
+  verify-windows:
+    name: Verify module tests (Windows)
+    runs-on: windows-latest
+    steps:
+      # actions/checkout v5.0.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      # actions/setup-go v7.0.0（Node.js 24）
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: "1.22.x"
+          cache: false
+      - name: Run Windows module tests
+        run: go test ./...
+
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
-    needs: verify
+    needs: [verify, verify-windows]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -49,6 +65,10 @@ jobs:
           - goos: darwin
             goarch: amd64
           - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
             goarch: arm64
     steps:
       # actions/checkout v5.0.0
@@ -69,19 +89,29 @@ jobs:
           set -euo pipefail
           name="ssh-remote_${VERSION}_${GOOS}_${GOARCH}"
           ldflags="-s -w -X github.com/CodingOX/ssh-remote/internal/version.Version=${VERSION}"
+          bin="ssh-remote"
+          if [ "${GOOS}" = "windows" ]; then
+            bin="ssh-remote.exe"
+          fi
           mkdir -p dist/"${name}"
           CGO_ENABLED=0 go build \
             -trimpath \
             -ldflags "${ldflags}" \
-            -o dist/"${name}"/ssh-remote \
+            -o dist/"${name}"/"${bin}" \
             ./cmd/ssh-remote
-          tar -C dist -czf dist/"${name}".tar.gz "${name}"
+          if [ "${GOOS}" = "windows" ]; then
+            (cd dist && zip -r "${name}.zip" "${name}")
+          else
+            tar -C dist -czf dist/"${name}".tar.gz "${name}"
+          fi
           rm -rf dist/"${name}"
       # actions/upload-artifact v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ssh-remote_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 1
 
@@ -106,7 +136,7 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum ssh-remote_*.tar.gz > SHA256SUMS
+          sha256sum ssh-remote_*.tar.gz ssh-remote_*.zip > SHA256SUMS
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
