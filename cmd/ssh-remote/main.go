@@ -3,6 +3,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -11,6 +12,13 @@ import (
 	"github.com/CodingOX/ssh-remote/internal/response"
 	"github.com/CodingOX/ssh-remote/internal/version"
 )
+
+// execSpec 保存 exec 子命令解析后的目标与命令来源。
+type execSpec struct {
+	host     string
+	cmdParts []string
+	useStdin bool
+}
 
 func main() {
 	cfg, args, err := parseGlobal(os.Args[1:])
@@ -29,10 +37,51 @@ func main() {
 		return
 	}
 
+	env := executeCLI(cfg, args[0], args[1:], os.Stdin, isCharDevice(os.Stdin))
+	response.WriteAndExit(env)
+}
+
+// executeCLI 先解析子命令及子命令位置上的旗标，再加载 policy 并分派执行。
+// 这样放在子命令之后的 `--policy` / `--config` / `--timeout` / `--workdir` 也能生效。
+func executeCLI(cfg *app.Config, sub string, rest []string, stdin io.Reader, stdinIsCharDev bool) response.Envelope {
+	var (
+		execArg    execSpec
+		getHost    string
+		getRemote  string
+		getLocal   string
+		putHost    string
+		putLocal   string
+		putRemote  string
+		doctorHost string
+		err        error
+	)
+
+	switch sub {
+	case "hosts", "policy":
+		var pos []string
+		pos, err = parseSubFlags(cfg, rest)
+		if err == nil && len(pos) > 0 {
+			err = fmt.Errorf("unexpected arguments for %s: %s", sub, strings.Join(pos, " "))
+		}
+	case "exec":
+		execArg, err = parseExec(cfg, rest)
+	case "get":
+		getHost, getRemote, getLocal, err = parseGet(cfg, rest)
+	case "put":
+		putHost, putLocal, putRemote, err = parsePut(cfg, rest)
+	case "doctor":
+		doctorHost, err = parseDoctor(cfg, rest)
+	default:
+		return usageEnv(sub, "unknown subcommand: "+sub)
+	}
+	if err != nil {
+		return usageEnv(sub, err.Error())
+	}
+
 	if err := cfg.LoadPolicy(); err != nil {
-		response.WriteAndExit(response.Envelope{
+		return response.Envelope{
 			OK:        false,
-			Action:    args[0],
+			Action:    sub,
 			Retriable: response.RetriableFor(response.CodeUsage, false),
 			Error:     &response.ErrorBody{Code: response.CodeUsage, Message: "policy: " + err.Error()},
 			Meta: response.Meta{
@@ -41,52 +90,71 @@ func main() {
 				TimeoutMs: 0,
 			},
 			Result: nil,
-		})
-		return
+		}
 	}
 
-	sub := args[0]
-	rest := args[1:]
-
-	var env response.Envelope
 	switch sub {
 	case "hosts":
-		env = app.Hosts(cfg)
+		return app.Hosts(cfg)
 	case "exec":
-		host, cmd, err := parseExec(rest)
-		if err != nil {
-			env = usageEnv("exec", err.Error())
-		} else {
-			env = app.Exec(cfg, host, cmd)
+		if execArg.useStdin {
+			cmd, err := readCommandFromStdin(stdin, stdinIsCharDev, cfg.Policy.MaxCommandChars)
+			if err != nil {
+				return usageEnv("exec", err.Error())
+			}
+			return app.ExecCommand(cfg, execArg.host, cmd)
 		}
+		return app.Exec(cfg, execArg.host, execArg.cmdParts)
 	case "get":
-		host, remote, local, err := parseGet(rest)
-		if err != nil {
-			env = usageEnv("get", err.Error())
-		} else {
-			env = app.Get(cfg, host, remote, local)
-		}
+		return app.Get(cfg, getHost, getRemote, getLocal)
 	case "put":
-		host, local, remote, err := parsePut(rest)
-		if err != nil {
-			env = usageEnv("put", err.Error())
-		} else {
-			env = app.Put(cfg, host, local, remote)
-		}
+		return app.Put(cfg, putHost, putLocal, putRemote)
 	case "policy":
-		env = app.ShowPolicy(cfg)
+		return app.ShowPolicy(cfg)
 	case "doctor":
-		host, err := parseDoctor(rest)
-		if err != nil {
-			env = usageEnv("doctor", err.Error())
-		} else {
-			env = app.Doctor(cfg, host)
-		}
+		return app.Doctor(cfg, doctorHost)
 	default:
-		env = usageEnv(sub, "unknown subcommand: "+sub)
+		return usageEnv(sub, "unknown subcommand: "+sub)
 	}
+}
 
-	response.WriteAndExit(env)
+func isCharDevice(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// readCommandFromStdin 从 stdin 读取原样远端命令字符串（配合 heredoc `<<'EOF'` 消除本机 shell 引号转义）。
+// 读取上限做有界截断以防超大输入撑爆内存，真实长度限制仍交由 policy.CheckCommandLength 报 policy_denied。
+func readCommandFromStdin(r io.Reader, isCharDev bool, maxChars int) (string, error) {
+	if isCharDev {
+		return "", fmt.Errorf("--stdin requires piped, file, or heredoc input")
+	}
+	if r == nil {
+		return "", fmt.Errorf("command from stdin is empty")
+	}
+	if maxChars <= 0 {
+		maxChars = 5000
+	}
+	// 预留少量余量覆盖末尾换行与超限判定，避免精确等于 maxChars 且带末尾换行时误判。
+	const slack = 4096
+	data, err := io.ReadAll(io.LimitReader(r, int64(maxChars)+slack+1))
+	if err != nil {
+		return "", fmt.Errorf("read stdin: %w", err)
+	}
+	if strings.IndexByte(string(data), 0) >= 0 {
+		return "", fmt.Errorf("command from stdin must not contain NUL bytes")
+	}
+	cmd := strings.TrimRight(string(data), "\r\n")
+	if strings.TrimSpace(cmd) == "" {
+		return "", fmt.Errorf("command from stdin is empty")
+	}
+	return cmd, nil
 }
 
 func isMetaSub(sub string) bool {
@@ -148,22 +216,100 @@ func helpText() string {
 	return `ssh-remote — thin OpenSSH wrapper for agent skills (S2)
 
 Usage:
-  ssh-remote [global flags] hosts
-  ssh-remote [global flags] exec <host> -- <command...>
-  ssh-remote [global flags] get  <host> <remote-path> [local-path]
-  ssh-remote [global flags] put  <host> <local-path> <remote-path>
-  ssh-remote [global flags] policy
-  ssh-remote [global flags] doctor <host>
+  ssh-remote hosts [flags]
+  ssh-remote exec [flags] <host> [flags] -- <command...>
+  ssh-remote exec [flags] <host> [flags] --stdin
+  ssh-remote get  [flags] <host> <remote-path> [local-path]
+  ssh-remote put  [flags] <host> <local-path> <remote-path>
+  ssh-remote policy [flags]
+  ssh-remote doctor [flags] <host>
 
-Global flags:
+Flags (accepted before or after subcommand; before -- for exec):
   --config <path>    ssh config file (-F)
   --policy <path>    policy.toml path
   --timeout <dur>    e.g. 30s, 2m
   --workdir <path>   remote cd before exec
+  --stdin            exec only: read exact command from stdin (e.g. <<'EOF')
 `
 }
 
-// parseGlobal 解析全局 flag，返回剩余 args。
+// consumeGlobalFlag 尝试解析 argv[i] 处的全局旗标（支持 --k v 与 --k=v）。
+// 返回值 next 为消费后的下一索引，matched 表示是否命中已知全局旗标。
+func consumeGlobalFlag(cfg *app.Config, argv []string, i int) (next int, matched bool, err error) {
+	a := argv[i]
+	takeValue := func(name string) (string, int, error) {
+		if i+1 >= len(argv) || argv[i+1] == "--" {
+			return "", i, fmt.Errorf("missing value for %s", name)
+		}
+		return argv[i+1], i + 2, nil
+	}
+
+	switch {
+	case a == "--config":
+		v, n, err := takeValue("--config")
+		if err != nil {
+			return 0, true, err
+		}
+		cfg.SSHConfig = v
+		return n, true, nil
+	case strings.HasPrefix(a, "--config="):
+		cfg.SSHConfig = strings.TrimPrefix(a, "--config=")
+		return i + 1, true, nil
+	case a == "--policy":
+		v, n, err := takeValue("--policy")
+		if err != nil {
+			return 0, true, err
+		}
+		cfg.PolicyPath = v
+		return n, true, nil
+	case strings.HasPrefix(a, "--policy="):
+		cfg.PolicyPath = strings.TrimPrefix(a, "--policy=")
+		return i + 1, true, nil
+	case a == "--timeout":
+		v, n, err := takeValue("--timeout")
+		if err != nil {
+			return 0, true, err
+		}
+		d, err := parsePositiveDuration(v)
+		if err != nil {
+			return 0, true, err
+		}
+		cfg.Timeout = d
+		return n, true, nil
+	case strings.HasPrefix(a, "--timeout="):
+		d, err := parsePositiveDuration(strings.TrimPrefix(a, "--timeout="))
+		if err != nil {
+			return 0, true, err
+		}
+		cfg.Timeout = d
+		return i + 1, true, nil
+	case a == "--workdir":
+		v, n, err := takeValue("--workdir")
+		if err != nil {
+			return 0, true, err
+		}
+		cfg.Workdir = v
+		return n, true, nil
+	case strings.HasPrefix(a, "--workdir="):
+		cfg.Workdir = strings.TrimPrefix(a, "--workdir=")
+		return i + 1, true, nil
+	default:
+		return i, false, nil
+	}
+}
+
+func parsePositiveDuration(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --timeout: %w", err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid --timeout: must be positive")
+	}
+	return d, nil
+}
+
+// parseGlobal 解析子命令之前的全局 flag，返回剩余 args。
 func parseGlobal(argv []string) (*app.Config, []string, error) {
 	cfg := &app.Config{}
 	i := 0
@@ -176,42 +322,16 @@ func parseGlobal(argv []string) (*app.Config, []string, error) {
 		if !strings.HasPrefix(a, "-") {
 			break
 		}
-		switch {
-		case a == "--config" && i+1 < len(argv):
-			cfg.SSHConfig = argv[i+1]
-			i += 2
-		case strings.HasPrefix(a, "--config="):
-			cfg.SSHConfig = strings.TrimPrefix(a, "--config=")
-			i++
-		case a == "--policy" && i+1 < len(argv):
-			cfg.PolicyPath = argv[i+1]
-			i += 2
-		case strings.HasPrefix(a, "--policy="):
-			cfg.PolicyPath = strings.TrimPrefix(a, "--policy=")
-			i++
-		case a == "--timeout" && i+1 < len(argv):
-			d, err := time.ParseDuration(argv[i+1])
-			if err != nil {
-				return nil, nil, fmt.Errorf("invalid --timeout: %w", err)
-			}
-			cfg.Timeout = d
-			i += 2
-		case strings.HasPrefix(a, "--timeout="):
-			d, err := time.ParseDuration(strings.TrimPrefix(a, "--timeout="))
-			if err != nil {
-				return nil, nil, fmt.Errorf("invalid --timeout: %w", err)
-			}
-			cfg.Timeout = d
-			i++
-		case a == "--workdir" && i+1 < len(argv):
-			cfg.Workdir = argv[i+1]
-			i += 2
-		case strings.HasPrefix(a, "--workdir="):
-			cfg.Workdir = strings.TrimPrefix(a, "--workdir=")
-			i++
-		case a == "-h", a == "--help":
+		if next, ok, err := consumeGlobalFlag(cfg, argv, i); err != nil {
+			return nil, nil, err
+		} else if ok {
+			i = next
+			continue
+		}
+		switch a {
+		case "-h", "--help":
 			return cfg, []string{"help"}, nil
-		case a == "-V", a == "--version":
+		case "-V", "--version":
 			return cfg, []string{"version"}, nil
 		default:
 			return nil, nil, fmt.Errorf("unknown flag: %s", a)
@@ -220,103 +340,176 @@ func parseGlobal(argv []string) (*app.Config, []string, error) {
 	return cfg, argv[i:], nil
 }
 
-// globalFlagNames 是 parseGlobal 认识的全局旗标名（含 --k=v 形式的前缀）。
-// 仅用于在子命令之后误放全局旗标时给出明确的使用错误，不参与实际解析。
-var globalFlagNames = []string{"--config", "--policy", "--timeout", "--workdir"}
+// parseSubFlags 在非 exec 子命令参数中提取任意位置的全局旗标，返回纯位置参数。
+// 遇到 `--` 后停止旗标解析，其余一律作为位置参数保留。
+func parseSubFlags(cfg *app.Config, args []string) ([]string, error) {
+	var pos []string
+	for i := 0; i < len(args); {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
+			return nil, err
+		} else if ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			return nil, fmt.Errorf("unknown flag: %s", a)
+		}
+		pos = append(pos, a)
+		i++
+	}
+	return pos, nil
+}
 
-// matchGlobalFlag 报告 a 是否为全局旗标（支持 `--timeout 30s` 与 `--timeout=30s` 两种写法）。
-func matchGlobalFlag(a string) string {
-	for _, name := range globalFlagNames {
-		if a == name || strings.HasPrefix(a, name+"=") {
+// execFlagNames 是仅用于 `--` 之后首参误放检测的 CLI 旗标名。
+var execFlagNames = []string{"--config", "--policy", "--timeout", "--workdir", "--stdin"}
+
+// matchExecFlag 报告 a 是否为本 CLI 在 exec 上认识的旗标名。
+func matchExecFlag(a string) string {
+	for _, name := range execFlagNames {
+		if a == name || (name != "--stdin" && strings.HasPrefix(a, name+"=")) {
 			return name
 		}
 	}
 	return ""
 }
 
-// detectMisplacedGlobalFlag 检测远端命令“首参”是否是误放的全局旗标。
-//
-// 背景：parseGlobal 只在第一个非 flag 参数之前解析全局旗标。若写成
-// `exec <host> --workdir /x -- cmd`（SKILL 文档旧示例即为此写法），
-// 该旗标既不会被本机解析、又会被当成远端命令原样发送，远端 shell 报
-// “--: invalid option”。这是典型的静默失败：本机不报错，远端错误信息
-// 与真实原因无关，排查成本极高。
-//
-// 为什么只看首参：只有首参才是“放错位置的全局旗标”。远端命令内部合法
-// 出现同名旗标的情形很常见（如 `docker run --timeout 30 ...`），若全量
-// 扫描会误伤合法命令，比静默失败更糟。
-func detectMisplacedGlobalFlag(rest []string) error {
+// detectMisplacedFlagAfterSep 检测 `--` 之后远端命令“首参”是否误放了本 CLI 旗标。
+// 远端命令内部合法出现同名旗标（如 `docker run --timeout 30`）位于后续参数，不受影响。
+func detectMisplacedFlagAfterSep(rest []string) error {
 	if len(rest) == 0 {
 		return nil
 	}
-	// 允许 `--` 作为命令分隔符；真正的旗标位在其后。
-	head := rest
-	if head[0] == "--" {
-		head = head[1:]
-	}
-	if len(head) == 0 {
+	name := matchExecFlag(rest[0])
+	if name == "" {
 		return nil
 	}
-	if name := matchGlobalFlag(head[0]); name != "" {
-		return fmt.Errorf(
-			"global flag %s must be placed before the subcommand, e.g. "+
-				"`ssh-remote %s <value> exec <host> -- <command...>`",
-			name, name)
+	if name == "--stdin" {
+		return fmt.Errorf("flag --stdin must be placed before --, e.g. `ssh-remote exec <host> --stdin`")
 	}
-	return nil
+	return fmt.Errorf(
+		"flag %s must be placed before --, e.g. "+
+			"`ssh-remote exec <host> %s <value> -- <command...>`",
+		name, name)
 }
 
-
-func parseExec(args []string) (host string, cmd []string, err error) {
-	if len(args) < 1 {
-		return "", nil, fmt.Errorf("usage: exec <host> -- <command...>")
+// parseExec 解析 exec 子命令：支持在 host 前后（-- 之前）放置全局旗标与 --stdin，
+// 并将 -- 之后（或首个非旗标命令词之后）的参数原样保留给远端 shell。
+func parseExec(cfg *app.Config, args []string) (execSpec, error) {
+	var spec execSpec
+	i := 0
+	// 1) host 之前允许出现全局旗标或 --stdin（如 `exec --workdir /tmp h -- pwd`）
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--stdin" {
+			spec.useStdin = true
+			i++
+			continue
+		}
+		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
+			return spec, err
+		} else if ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return spec, fmt.Errorf("unknown flag for exec: %s", a)
+		}
+		spec.host = a
+		i++
+		break
 	}
-	// 全局旗标写在 exec 与 host 之间（`exec --workdir /tmp h -- cmd`）时，
-	// host 位会落到旗标上，后续 ssh 以一个不存在的 Host 去连接，报错同样失真。
-	if name := matchGlobalFlag(args[0]); name != "" {
-		return "", nil, fmt.Errorf(
-			"global flag %s must be placed before the subcommand, e.g. "+
-				"`ssh-remote %s <value> exec <host> -- <command...>`",
-			name, name)
+	if spec.host == "" {
+		return spec, fmt.Errorf("usage: exec [flags] <host> [flags] (--stdin | -- <command...>)")
 	}
 
-	host = args[0]
-	rest := args[1:]
-	// 跳过可选 --
-	if len(rest) > 0 && rest[0] == "--" {
-		rest = rest[1:]
+	// 2) host 之后、--（或首个命令词）之前同样允许出现全局旗标或 --stdin
+	//    （如 `exec prod-api --workdir /var/log/nginx -- tail -n 50 error.log`）
+	sawSep := false
+	for i < len(args) {
+		a := args[i]
+		if a == "--" {
+			sawSep = true
+			i++
+			break
+		}
+		if a == "--stdin" {
+			spec.useStdin = true
+			i++
+			continue
+		}
+		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
+			return spec, err
+		} else if ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return spec, fmt.Errorf("unknown flag for exec: %s (use -- before remote commands starting with -)", a)
+		}
+		break
+	}
+
+	rest := args[i:]
+	if spec.useStdin {
+		if len(rest) > 0 {
+			return spec, fmt.Errorf("--stdin cannot be combined with command arguments")
+		}
+		return spec, nil
 	}
 	if len(rest) == 0 {
-		return host, nil, fmt.Errorf("command is required")
+		return spec, fmt.Errorf("command is required (pass -- <command...> or --stdin)")
 	}
-	// 拦截误放的全局旗标（见 detectMisplacedGlobalFlag 注释）。
-	if err := detectMisplacedGlobalFlag(rest); err != nil {
-		return host, nil, err
+	// 3) 若在 `--` 之后首参仍误放本 CLI 旗标，提前返回 usage 错误。
+	if sawSep {
+		if err := detectMisplacedFlagAfterSep(rest); err != nil {
+			return spec, err
+		}
 	}
-	return host, rest, nil
+	spec.cmdParts = rest
+	return spec, nil
 }
 
-func parseGet(args []string) (host, remote, local string, err error) {
-	if len(args) < 2 {
-		return "", "", "", fmt.Errorf("usage: get <host> <remote-path> [local-path]")
+func parseGet(cfg *app.Config, args []string) (host, remote, local string, err error) {
+	pos, err := parseSubFlags(cfg, args)
+	if err != nil {
+		return "", "", "", err
 	}
-	host, remote = args[0], args[1]
-	if len(args) >= 3 {
-		local = args[2]
+	if len(pos) < 2 || len(pos) > 3 {
+		return "", "", "", fmt.Errorf("usage: get [flags] <host> <remote-path> [local-path]")
+	}
+	host, remote = pos[0], pos[1]
+	if len(pos) == 3 {
+		local = pos[2]
 	}
 	return host, remote, local, nil
 }
 
-func parsePut(args []string) (host, local, remote string, err error) {
-	if len(args) < 3 {
-		return "", "", "", fmt.Errorf("usage: put <host> <local-path> <remote-path>")
+func parsePut(cfg *app.Config, args []string) (host, local, remote string, err error) {
+	pos, err := parseSubFlags(cfg, args)
+	if err != nil {
+		return "", "", "", err
 	}
-	return args[0], args[1], args[2], nil
+	if len(pos) != 3 {
+		return "", "", "", fmt.Errorf("usage: put [flags] <host> <local-path> <remote-path>")
+	}
+	return pos[0], pos[1], pos[2], nil
 }
 
-func parseDoctor(args []string) (host string, err error) {
-	if len(args) < 1 {
-		return "", fmt.Errorf("usage: doctor <host>")
+func parseDoctor(cfg *app.Config, args []string) (host string, err error) {
+	pos, err := parseSubFlags(cfg, args)
+	if err != nil {
+		return "", err
 	}
-	return args[0], nil
+	if len(pos) != 1 {
+		return "", fmt.Errorf("usage: doctor [flags] <host>")
+	}
+	return pos[0], nil
 }

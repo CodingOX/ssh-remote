@@ -432,7 +432,7 @@ func Hosts(c *Config) response.Envelope {
 	})
 }
 
-// Exec 远程执行命令。
+// Exec 远程执行命令（将 commandParts 按空格拼接后委托给 ExecCommand）。
 func Exec(c *Config, host string, commandParts []string) response.Envelope {
 	to := c.timeout()
 	if host == "" {
@@ -441,7 +441,19 @@ func Exec(c *Config, host string, commandParts []string) response.Envelope {
 	if len(commandParts) == 0 {
 		return fail("exec", host, response.CodeUsage, "command is required", to, nil)
 	}
-	userCmd := strings.Join(commandParts, " ")
+	return ExecCommand(c, host, strings.Join(commandParts, " "))
+}
+
+// ExecCommand 远程执行单条原始命令字符串（供 --stdin 与 Exec 复用同一策略链路）。
+func ExecCommand(c *Config, host, command string) response.Envelope {
+	to := c.timeout()
+	if host == "" {
+		return fail("exec", "", response.CodeUsage, "host is required", to, nil)
+	}
+	if strings.TrimSpace(command) == "" {
+		return fail("exec", host, response.CodeUsage, "command is required", to, nil)
+	}
+	userCmd := command
 	finalCmd := runner.WrapWorkdir(c.Workdir, userCmd)
 
 	if err := c.Policy.CheckCommand(userCmd, finalCmd); err != nil {
