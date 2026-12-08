@@ -150,7 +150,9 @@ func readCommandFromStdin(r io.Reader, isCharDev bool, maxChars int) (string, er
 	if strings.IndexByte(string(data), 0) >= 0 {
 		return "", fmt.Errorf("command from stdin must not contain NUL bytes")
 	}
-	cmd := strings.TrimRight(string(data), "\r\n")
+	// 将 Windows 管道/文件传入的 CRLF 统一归一化为 LF，避免中间行残留 \r 导致远端 POSIX shell 语法错。
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	cmd := strings.TrimRight(normalized, "\r\n")
 	if strings.TrimSpace(cmd) == "" {
 		return "", fmt.Errorf("command from stdin is empty")
 	}

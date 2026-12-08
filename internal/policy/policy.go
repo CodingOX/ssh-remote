@@ -4,8 +4,10 @@ package policy
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -46,12 +48,12 @@ func Default() *Policy {
 
 // Load 加载默认并与文件合并；文件不存在则纯默认。
 // 未知键会导致 TOML 解码失败（Strict 元数据检查）。
-func Load(path string) (*Policy, error) {
+func Load(filePath string) (*Policy, error) {
 	p := Default()
-	if path == "" {
+	if filePath == "" {
 		return p, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return p, nil
@@ -328,16 +330,19 @@ func firstCommandWord(seg string) string {
 	return ""
 }
 
+// cleanPOSIXPath 按 POSIX 规则规范化路径，避免在 Windows 上误用 filepath.Clean 触发盘符/UNC 语义。
+func cleanPOSIXPath(p string) string {
+	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
+}
+
 // CheckWritePath 校验 put 远端路径是否在白名单内。
 // remoteHome 为远端 $HOME（可为空；若白名单含 ~/ 且 home 为空则无法匹配 ~ 项）。
 func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
 	if remotePath == "" {
 		return fmt.Errorf("remote path is empty")
 	}
-	// 规范化：清理 . 与 ..；若仍含 .. 则拒绝
-	clean := filepath.Clean(remotePath)
-	// 远端路径按 POSIX 处理
-	clean = strings.ReplaceAll(clean, "\\", "/")
+	// 远端路径一律按 POSIX 规范化，清理 . 与 ..；若仍含 .. 则拒绝
+	clean := cleanPOSIXPath(remotePath)
 	if clean == "." || clean == "" {
 		return fmt.Errorf("remote path is empty")
 	}
@@ -360,8 +365,7 @@ func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
 		}
 		rest := strings.TrimPrefix(remotePath, "~")
 		rest = strings.TrimPrefix(rest, "/")
-		expanded := filepath.Clean(remoteHome + "/" + rest)
-		expanded = strings.ReplaceAll(expanded, "\\", "/")
+		expanded := cleanPOSIXPath(remoteHome + "/" + rest)
 		candidates = append(candidates, expanded)
 		// 也保留 ~/ 形式用于匹配白名单中的 ~/ 条目
 		candidates = append(candidates, remotePath)
@@ -378,10 +382,7 @@ func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
 			if remoteHome == "" {
 				continue
 			}
-			expandedEntry = strings.ReplaceAll(
-				filepath.Clean(remoteHome+"/"+strings.TrimPrefix(entry, "~/")),
-				"\\", "/",
-			)
+			expandedEntry = cleanPOSIXPath(remoteHome + "/" + strings.TrimPrefix(entry, "~/"))
 			if strings.HasSuffix(entry, "/") && !strings.HasSuffix(expandedEntry, "/") {
 				expandedEntry += "/"
 			}
@@ -396,23 +397,23 @@ func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
 }
 
 // matchAllow：条目以 / 结尾则前缀匹配，否则精确匹配（Spec：明确文件全路径或目录前缀）。
-func matchAllow(entry, path string) bool {
+func matchAllow(entry, target string) bool {
 	if entry == "" {
 		return false
 	}
 	// ~/ 形式：用前缀语义
 	if strings.HasPrefix(entry, "~/") {
-		if strings.HasPrefix(path, "~/") || path == entry {
+		if strings.HasPrefix(target, "~/") || target == entry {
 			if strings.HasSuffix(entry, "/") {
-				return strings.HasPrefix(path, entry) || path+"/" == entry
+				return strings.HasPrefix(target, entry) || target+"/" == entry
 			}
-			return path == entry || strings.HasPrefix(path, entry+"/")
+			return target == entry || strings.HasPrefix(target, entry+"/")
 		}
 	}
 	if strings.HasSuffix(entry, "/") {
-		return strings.HasPrefix(path, entry) || path+"/" == entry || path == strings.TrimSuffix(entry, "/")
+		return strings.HasPrefix(target, entry) || target+"/" == entry || target == strings.TrimSuffix(entry, "/")
 	}
-	return path == entry
+	return target == entry
 }
 
 // CheckReadPath 校验 get 远端路径是否命中 read_denylist。
@@ -448,7 +449,7 @@ func (p *Policy) CheckReadPath(remotePath, remoteHome string) error {
 }
 
 func remotePathCandidates(remotePath, remoteHome string) ([]string, error) {
-	clean := strings.ReplaceAll(filepath.Clean(remotePath), "\\", "/")
+	clean := cleanPOSIXPath(remotePath)
 	if clean == "." || clean == "" {
 		return nil, fmt.Errorf("remote path is empty")
 	}
@@ -466,7 +467,7 @@ func remotePathCandidates(remotePath, remoteHome string) ([]string, error) {
 			return nil, fmt.Errorf("cannot expand ~ without remote home")
 		}
 		rest := strings.TrimPrefix(strings.TrimPrefix(remotePath, "~"), "/")
-		expanded := strings.ReplaceAll(filepath.Clean(remoteHome+"/"+rest), "\\", "/")
+		expanded := cleanPOSIXPath(remoteHome + "/" + rest)
 		candidates = append(candidates, expanded, remotePath)
 	}
 	return candidates, nil
@@ -476,10 +477,7 @@ func expandHomeEntry(entry, home string) string {
 	if !strings.HasPrefix(entry, "~/") || home == "" {
 		return entry
 	}
-	expanded := strings.ReplaceAll(
-		filepath.Clean(home+"/"+strings.TrimPrefix(entry, "~/")),
-		"\\", "/",
-	)
+	expanded := cleanPOSIXPath(home + "/" + strings.TrimPrefix(entry, "~/"))
 	if strings.HasSuffix(entry, "/") && !strings.HasSuffix(expanded, "/") {
 		expanded += "/"
 	}
@@ -487,9 +485,9 @@ func expandHomeEntry(entry, home string) string {
 }
 
 // matchDeny：authorized_keys 为后缀匹配；条目以 / 结尾为前缀；否则精确。
-func matchDeny(entry, expandedEntry, path string) bool {
+func matchDeny(entry, expandedEntry, target string) bool {
 	if entry == "authorized_keys" {
-		return strings.HasSuffix(path, "authorized_keys") || strings.HasSuffix(path, "/authorized_keys")
+		return strings.HasSuffix(target, "authorized_keys") || strings.HasSuffix(target, "/authorized_keys")
 	}
 	for _, e := range []string{expandedEntry, entry} {
 		if e == "" {
@@ -497,21 +495,21 @@ func matchDeny(entry, expandedEntry, path string) bool {
 		}
 		if strings.HasPrefix(e, "~/") {
 			if strings.HasSuffix(e, "/") {
-				if strings.HasPrefix(path, e) {
+				if strings.HasPrefix(target, e) {
 					return true
 				}
-			} else if path == e || strings.HasPrefix(path, e+"/") {
+			} else if target == e || strings.HasPrefix(target, e+"/") {
 				return true
 			}
 			continue
 		}
 		if strings.HasSuffix(e, "/") {
-			if strings.HasPrefix(path, e) || path+"/" == e || path == strings.TrimSuffix(e, "/") {
+			if strings.HasPrefix(target, e) || target+"/" == e || target == strings.TrimSuffix(e, "/") {
 				return true
 			}
 			continue
 		}
-		if path == e {
+		if target == e {
 			return true
 		}
 	}
@@ -520,11 +518,15 @@ func matchDeny(entry, expandedEntry, path string) bool {
 
 // CheckLocalSource 校验 put 本机源路径是否命中 local_denylist。
 func (p *Policy) CheckLocalSource(localPath, homeDir string) error {
+	return p.checkLocalSourceWithCase(localPath, homeDir, runtime.GOOS == "windows")
+}
+
+func (p *Policy) checkLocalSourceWithCase(localPath, homeDir string, caseInsensitive bool) error {
 	if localPath == "" {
 		return fmt.Errorf("local path is empty")
 	}
 	clean := filepath.Clean(localPath)
-	if err := p.checkLocalDenylist(clean, homeDir); err != nil {
+	if err := p.checkLocalDenylistWithCase(clean, homeDir, caseInsensitive); err != nil {
 		return err
 	}
 	return nil
@@ -532,46 +534,75 @@ func (p *Policy) CheckLocalSource(localPath, homeDir string) error {
 
 // CheckLocalDest 校验 get 本机目标路径：local_denylist 与仓库 .git/ 均拒绝。
 func (p *Policy) CheckLocalDest(localPath, homeDir, repoRoot string) error {
+	return p.checkLocalDestWithCase(localPath, homeDir, repoRoot, runtime.GOOS == "windows")
+}
+
+func (p *Policy) checkLocalDestWithCase(localPath, homeDir, repoRoot string, caseInsensitive bool) error {
 	if localPath == "" {
 		return fmt.Errorf("local path is empty")
 	}
 	clean := filepath.Clean(localPath)
-	if err := p.checkLocalDenylist(clean, homeDir); err != nil {
+	if err := p.checkLocalDenylistWithCase(clean, homeDir, caseInsensitive); err != nil {
 		return err
 	}
-	if isRepoGitPath(clean, repoRoot) || containsGitSegment(clean) {
+	if isRepoGitPathWithCase(clean, repoRoot, caseInsensitive) || containsGitSegmentWithCase(clean, caseInsensitive) {
 		return fmt.Errorf("local dest path denied: %s", localPath)
 	}
 	return nil
 }
 
-func (p *Policy) checkLocalDenylist(localPath, homeDir string) error {
-	path := filepath.ToSlash(localPath)
+// checkLocalDenylistWithCase 校验本机路径是否命中 local_denylist；
+// 在 Windows（大小写不敏感文件系统）上按小写折叠匹配，避免通过改变目录大小写绕过 ~/.ssh/ 拦截。
+func (p *Policy) checkLocalDenylistWithCase(localPath, homeDir string, caseInsensitive bool) error {
+	norm := cleanPOSIXPath(filepath.ToSlash(localPath))
+	candidates := []string{norm}
+	if abs, err := filepath.Abs(localPath); err == nil {
+		absNorm := cleanPOSIXPath(filepath.ToSlash(abs))
+		if absNorm != norm {
+			candidates = append(candidates, absNorm)
+		}
+	}
 	for _, entry := range p.LocalDenylist {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
-		expandedEntry := expandHomeEntry(entry, homeDir)
-		if matchDeny(entry, expandedEntry, path) {
-			return fmt.Errorf("local path denied: %s", localPath)
+		entrySlash := strings.ReplaceAll(entry, "\\", "/")
+		expandedEntry := expandHomeEntry(entrySlash, homeDir)
+		for _, cand := range candidates {
+			e1, e2, c := entrySlash, expandedEntry, cand
+			if caseInsensitive {
+				e1 = strings.ToLower(e1)
+				e2 = strings.ToLower(e2)
+				c = strings.ToLower(c)
+			}
+			if matchDeny(e1, e2, c) {
+				return fmt.Errorf("local path denied: %s", localPath)
+			}
 		}
 	}
 	return nil
 }
 
-// containsGitSegment 拒绝任意路径中的 /.git/ 段（含末尾 /.git）。
-func containsGitSegment(path string) bool {
-	norm := filepath.ToSlash(filepath.Clean(path))
-	if strings.Contains(norm, "/.git/") {
+// containsGitSegment 拒绝任意路径中的 /.git/ 段（含末尾 /.git 与相对 .git/...）。
+func containsGitSegment(p string) bool {
+	return containsGitSegmentWithCase(p, runtime.GOOS == "windows")
+}
+
+func containsGitSegmentWithCase(p string, caseInsensitive bool) bool {
+	norm := cleanPOSIXPath(filepath.ToSlash(p))
+	if caseInsensitive {
+		norm = strings.ToLower(norm)
+	}
+	if norm == ".git" || strings.HasPrefix(norm, ".git/") || strings.Contains(norm, "/.git/") {
 		return true
 	}
 	return strings.HasSuffix(norm, "/.git")
 }
 
 // containsSSHSegment 拒绝任意路径中的 /.ssh/ 段（含末尾 /.ssh）。
-func containsSSHSegment(path string) bool {
-	norm := filepath.ToSlash(filepath.Clean(path))
+func containsSSHSegment(p string) bool {
+	norm := cleanPOSIXPath(p)
 	if strings.Contains(norm, "/.ssh/") {
 		return true
 	}
@@ -579,17 +610,32 @@ func containsSSHSegment(path string) bool {
 }
 
 // isRepoGitPath 拒绝写入仓库根下的 .git 目录。
-func isRepoGitPath(path, repoRoot string) bool {
+func isRepoGitPath(p, repoRoot string) bool {
+	return isRepoGitPathWithCase(p, repoRoot, runtime.GOOS == "windows")
+}
+
+func isRepoGitPathWithCase(p, repoRoot string, caseInsensitive bool) bool {
 	if repoRoot == "" {
 		return false
 	}
-	repoRoot = filepath.Clean(repoRoot)
-	clean := filepath.Clean(path)
-	rel, err := filepath.Rel(repoRoot, clean)
+	repoNorm := cleanPOSIXPath(filepath.ToSlash(repoRoot))
+	targetNorm := cleanPOSIXPath(filepath.ToSlash(p))
+	if caseInsensitive {
+		repoNorm = strings.ToLower(repoNorm)
+		targetNorm = strings.ToLower(targetNorm)
+	}
+	gitDir := strings.TrimRight(repoNorm, "/") + "/.git"
+	if targetNorm == gitDir || strings.HasPrefix(targetNorm, gitDir+"/") {
+		return true
+	}
+	rel, err := filepath.Rel(filepath.Clean(repoRoot), filepath.Clean(p))
 	if err != nil {
 		return false
 	}
-	rel = filepath.ToSlash(rel)
+	rel = cleanPOSIXPath(filepath.ToSlash(rel))
+	if caseInsensitive {
+		rel = strings.ToLower(rel)
+	}
 	return rel == ".git" || strings.HasPrefix(rel, ".git/")
 }
 

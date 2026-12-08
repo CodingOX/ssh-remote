@@ -511,7 +511,7 @@ func Get(c *Config, host, remotePath, localPath string) response.Envelope {
 		return fail("get", host, response.CodeUsage, "host and remote-path are required", to, nil)
 	}
 	if localPath == "" {
-		localPath = filepath.Base(remotePath)
+		localPath = path.Base(strings.ReplaceAll(remotePath, "\\", "/"))
 	}
 
 	homeDir := userHomeDir()

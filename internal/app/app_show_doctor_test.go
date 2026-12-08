@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -122,8 +123,9 @@ Host prod-api
 	if !result.PolicyOK {
 		t.Fatal("policy_ok=false, want true")
 	}
-	if !result.MuxEnabled {
-		t.Fatal("mux_enabled=false, want true (writable cache)")
+	wantMux := runtime.GOOS != "windows"
+	if result.MuxEnabled != wantMux {
+		t.Fatalf("mux_enabled=%v, want %v on %s", result.MuxEnabled, wantMux, runtime.GOOS)
 	}
 }
 

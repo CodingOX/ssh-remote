@@ -392,6 +392,12 @@ func TestReadCommandFromStdin(t *testing.T) {
 		t.Fatalf("exact length: cmd=%q err=%v", cmd, err)
 	}
 
+	// Windows CRLF 多行管道输入须统一归一化为 LF，避免中间行残留 \r 导致远端 shell 报错
+	cmd, err = readCommandFromStdin(strings.NewReader("echo first\r\necho second\r\n"), false, 5000)
+	if err != nil || cmd != "echo first\necho second" {
+		t.Fatalf("crlf multiline: cmd=%q err=%v", cmd, err)
+	}
+
 	// TTY / 字符设备立即报 usage
 	if _, err := readCommandFromStdin(strings.NewReader("uptime\n"), true, 5000); err == nil {
 		t.Fatal("want error when stdin is char device")

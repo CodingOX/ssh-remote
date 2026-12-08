@@ -3,6 +3,7 @@ package audit
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -100,9 +101,11 @@ func TestAppendBasic(t *testing.T) {
 	if !strings.Contains(lines[0], `"action":"exec"`) {
 		t.Errorf("unexpected line: %s", lines[0])
 	}
-	fi, _ := os.Stat(path)
-	if fi.Mode().Perm() != 0o600 {
-		t.Errorf("file perm = %o, want 600", fi.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		fi, _ := os.Stat(path)
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("file perm = %o, want 600", fi.Mode().Perm())
+		}
 	}
 }
 
@@ -230,11 +233,13 @@ func TestAppendTightensExistingPerms(t *testing.T) {
 	if err := Append(path, Record{Action: "exec", Cmd: "ls"}, 1024, 5); err != nil {
 		t.Fatal(err)
 	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Errorf("file perm = %o, want 600", fi.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("file perm = %o, want 600", fi.Mode().Perm())
+		}
 	}
 }

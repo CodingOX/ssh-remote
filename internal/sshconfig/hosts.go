@@ -214,7 +214,7 @@ func collectHosts(path string, seen map[string]struct{}, out *[]string, depth in
 }
 
 func expandTilde(p string) string {
-	if !strings.HasPrefix(p, "~/") {
+	if !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
 		return p
 	}
 	home, err := os.UserHomeDir()

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -121,9 +120,16 @@ func MuxEnabled(opt Options) bool {
 	return len(controlMuxArgs(opt)) > 0
 }
 
-// controlMuxArgs 返回 OpenSSH 连接复用参数；目录不可写或 DisableMux 时省略（回退单次握手）。
+// controlMuxArgs 返回 OpenSSH 连接复用参数；Windows、目录不可写或 DisableMux 时省略（回退单次握手）。
 func controlMuxArgs(opt Options) []string {
-	if opt.DisableMux {
+	return controlMuxArgsForOS(opt, runtime.GOOS)
+}
+
+// controlMuxArgsForOS 按目标平台构造连接复用参数（独立抽出以便跨平台单测验证）。
+func controlMuxArgsForOS(opt Options, goos string) []string {
+	// Windows 原生 OpenSSH（Win32-OpenSSH）不支持 Unix domain socket 的 ControlMaster，
+	// 强行传入会导致连接失败，因此自动禁用并回退为单次握手。
+	if opt.DisableMux || goos == "windows" {
 		return nil
 	}
 	dir, err := controlPathDir()
@@ -241,47 +247,6 @@ func runCaptured(ctx context.Context, opt Options, bin string, args []string) (*
 	}
 	res.ExitCode = 0
 	return res, nil
-}
-
-// setProcessGroup 让 ssh/scp 子进程成为新进程组组长，便于超时后整组清理。
-func setProcessGroup(cmd *exec.Cmd) {
-	if runtime.GOOS == "windows" {
-		return
-	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Setpgid = true
-}
-
-func processGroupID(cmd *exec.Cmd) int {
-	if runtime.GOOS == "windows" || cmd.Process == nil {
-		return 0
-	}
-	pgid, err := syscall.Getpgid(cmd.Process.Pid)
-	if err != nil {
-		return 0
-	}
-	return pgid
-}
-
-// killByPGID 在 context 超时后 best-effort 杀掉整棵子进程树。
-// 仅杀本次 cmd 的 pgid，不 SIGKILL 其他 ssh ControlMaster。
-// 共享 control socket（cm-%C 按 host 哈希）不在此删除，靠 ControlPersist 空闲回收。
-func killByPGID(pgid int, cmd *exec.Cmd) {
-	if runtime.GOOS == "windows" {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		return
-	}
-	if pgid > 0 {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		return
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
 }
 
 // limitedBuffer 截断写入，避免撑爆内存与 Agent 上下文。

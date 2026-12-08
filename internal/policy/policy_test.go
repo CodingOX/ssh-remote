@@ -514,3 +514,32 @@ func TestLoadAllowsNewPolicyKeys(t *testing.T) {
 		t.Fatalf("expected load with new keys: %v", err)
 	}
 }
+
+func TestWindowsCaseInsensitiveLocalDenylistAndGit(t *testing.T) {
+	p := Default()
+	home := `C:\Users\Alice`
+	repo := `C:\Work\Repo`
+
+	if err := p.checkLocalSourceWithCase(`c:\users\alice\.SSH\id_ed25519`, home, true); err == nil {
+		t.Fatal("expected case-insensitive deny for Windows .SSH source")
+	}
+	if err := p.checkLocalDestWithCase(`C:\USERS\ALICE\.ssh\authorized_keys`, home, repo, true); err == nil {
+		t.Fatal("expected case-insensitive deny for Windows .ssh dest")
+	}
+	if err := p.checkLocalDestWithCase(`c:\work\repo\.GIT\config`, home, repo, true); err == nil {
+		t.Fatal("expected case-insensitive deny for Windows repo .GIT dest")
+	}
+	if err := p.checkLocalDestWithCase(`D:\Other\.Git\HEAD`, home, repo, true); err == nil {
+		t.Fatal("expected case-insensitive deny for Windows nested .Git segment")
+	}
+}
+
+func TestRemotePathUsesPOSIXClean(t *testing.T) {
+	p := Default()
+	if err := p.CheckWritePath("//tmp/fix.sh", "/home/deploy"); err != nil {
+		t.Fatalf("expected //tmp/fix.sh cleaned to /tmp/fix.sh and allowed: %v", err)
+	}
+	if err := p.CheckReadPath("//home/deploy/.ssh/id_ed25519", ""); err == nil {
+		t.Fatal("expected //home/deploy/.ssh/id_ed25519 denied")
+	}
+}

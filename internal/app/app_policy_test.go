@@ -55,6 +55,7 @@ func TestGetDeniesLocalDestSSHAndGitWithoutNetwork(t *testing.T) {
 	t.Run("ssh dest", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
 		if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -103,6 +104,7 @@ func TestGetDeniesLocalDestSSHAndGitWithoutNetwork(t *testing.T) {
 func TestPutDeniesLocalSSHKeySourceWithoutNetwork(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
 	}
