@@ -47,12 +47,26 @@ description: >
 | `ssh-remote hosts` | 列出 SSH Host 与解析后的连接字段 |
 | `ssh-remote doctor <host>` | 检查本地前置、Host 解析、策略与可选连通探测 |
 | `ssh-remote policy` | 输出当前生效策略快照 |
-| `ssh-remote exec <host> -- <cmd...>` | 远程执行命令 |
+| `ssh-remote exec <host> -- <cmd...>` | 远程执行简单命令。argv 以空格拼接，不重组引号 |
+| `ssh-remote exec <host> --stdin` | 从 stdin 原样读取命令（推荐配合 `<<'EOF'` 处理含引号/SQL/变量/管道的命令） |
 | `ssh-remote get <host> <remote> [local]` | 下载小文件 |
 | `ssh-remote put <host> <local> <remote>` | 上传到允许的远端路径 |
 
-可按需使用 `--config`、`--policy`、`--timeout 30s`；`--workdir /path` 仅适用于 `exec`。
+可按需使用 `--config`、`--policy`、`--timeout 30s`（子命令前后均可）；`--workdir /path` 与 `--stdin` 用于 `exec`（放在 `<host>` 前后、`--` 之前）。
 
+## 引号与空格
+
+只要命令包含单/双引号、带空格的参数、SQL、远端 `$VAR`、管道或重定向，**优先使用 `--stdin` 配合单引号 heredoc `<<'EOF'`**，彻底绕开本机 shell 转义：
+
+```bash
+ssh-remote exec prod-api --stdin <<'EOF'
+psql -c 'SELECT name FROM pg_available_extensions'
+EOF
+```
+
+`--stdin` 会按原文把命令送进 `policy` 校验与 `ssh`（仍受黑名单、`read_only`、`max_command_chars` 约束，且 `read_only=true` 禁止控制符与多行命令）。复杂多步改动或需要人工审阅的长脚本，仍走「本机审阅 → `put` 到允许路径 → `exec`」。
+
+使用 `-- <cmd...>` 时，CLI 不会保留调用方的参数边界：`--` 后的 argv 仅以空格拼成一条字符串交给 `ssh host -- <command>`，由远端 shell 再分词。本机 shell 吃掉的引号不会出现在 `result.command` 里；执行后若发现 `result.command` 里的参数被拆散，改用 `--stdin <<'EOF'`，不要改用裸 `ssh` / `scp`。
 ## 错误分流
 
 - `connect`：SSH 握手、认证、跳板或主机可达性异常。先运行 `doctor <host>`，再检查 SSH 配置。
@@ -78,6 +92,9 @@ ssh-remote hosts
 ssh-remote doctor prod-api
 ssh-remote exec prod-api -- df -h
 ssh-remote exec prod-api --workdir /var/log/nginx -- tail -n 50 error.log
+ssh-remote exec prod-api --stdin <<'EOF'
+psql -c 'SELECT name FROM pg_available_extensions'
+EOF
 ssh-remote get prod-api /etc/nginx/nginx.conf /tmp/nginx.conf
 ssh-remote put prod-api ./fix.sh /tmp/fix.sh
 ssh-remote exec prod-api -- bash /tmp/fix.sh

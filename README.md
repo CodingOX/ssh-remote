@@ -61,11 +61,14 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 ```bash
 ssh-remote hosts
 ssh-remote exec <host> -- <command...>
+ssh-remote exec <host> --stdin <<'EOF'
+psql -c 'SELECT name FROM pg_available_extensions'
+EOF
 ssh-remote get  <host> <remote-path> [local-path]
 ssh-remote put  <host> <local-path> <remote-path>
 ```
 
-全局 flag：`--config`、`--policy`、`--timeout`、`--workdir`。
+全局 flag：`--config`、`--policy`、`--timeout`、`--workdir`（支持放在子命令前或后；`exec` 需放在 `--` 之前）。`exec` 另支持 `--stdin` 从标准输入原样读取命令，避免本机 shell 引号转义。
 
 策略默认：
 
