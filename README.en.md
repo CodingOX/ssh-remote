@@ -17,6 +17,7 @@ Compared with letting an agent assemble raw `ssh`/`scp` commands or running a lo
 - **Not an MCP server**: Adds no persistent tool-schema context bloat. Every invocation writes **a single JSON object to `stdout`** with machine-readable exit codes (`0`–`6`) for reliable agent parsing.
 - **Safety enforced in the CLI binary**: Command denylist/allowlist, read-only mode, remote and local path guards, output/file size caps, and hard timeouts are enforced in Go—not left to prompt instructions alone.
 - **Handshake multiplexing without interactive sessions**: Uses OpenSSH `ControlMaster` on macOS, Linux, and WSL to reuse SSH handshakes per host while avoiding stateful PTY sessions (see [ADR-0003](https://github.com/CodingOX/ssh-remote/blob/main/docs/adr/0003-no-session-reuse-daily-ops.md)).
+- **Embedded Skill & guided onboarding**: Bundles the version-matched Agent Skill and `policy.toml` template directly into the single binary via `go:embed`. Run `ssh-remote init` or `ssh-remote install-skill` to auto-detect 8 common agent directories and incrementally sync files without manual copying or version drift.
 
 ## Quick Start
 
@@ -94,18 +95,33 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 
 ### 2. Guided Setup & Agent Skill Install (Recommended)
 
-The CLI binary embeds the exact matching [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) bundle (`SKILL.md` and all 4 guides under `references/`) via `go:embed`—**no manual repo clone or copy needed**. Syncing is file-incremental and never deletes extra user-customized files in the target directory:
+The CLI binary embeds the exact matching [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) bundle (`SKILL.md` and all 4 guides under `references/`) and `policy.toml` template via `go:embed`—**no manual repo clone or copy needed**. Syncing is file-incremental and never deletes extra user-customized files in the target directory.
+
+**Option A: Guided 4-step onboarding wizard (recommended for first-time setup)**
+
+`ssh-remote init` walks through: **1. Local OpenSSH (`ssh`/`scp`/`ControlMaster`) check -> 2. Agent Skill auto-detection & incremental install -> 3. Optional `policy.toml` generation (`keep` / `default` / `readonly`) -> 4. `~/.ssh/config` Host scan & optional `doctor` probe**:
 
 ```bash
-# Guided 4-step wizard: OpenSSH check -> detect & install Skill -> optional policy.toml -> Host scan / doctor
+# Interactive terminal wizard (prompts go to stderr; final single JSON goes to stdout)
 ssh-remote init
 
-# Or install / upgrade only the bundled Agent Skill
-ssh-remote install-skill
+# Preview the full plan without writing files or probing remote hosts
+ssh-remote init --dry-run
+
+# Non-interactive setup (e.g. install for Claude + Codex, enable read-only policy, probe host)
+ssh-remote init --target claude,codex --policy-mode readonly --doctor prod-api --yes
+```
+
+Common `init` flags: `--target <ids>`, `--dir <path>`, `--policy-mode <keep|default|readonly>`, `--doctor <host>`, `--skip-skill`, `--skip-policy`, `--skip-doctor`, `--force` (allow overwriting an existing `policy.toml` in non-interactive mode), `--dry-run`, `--yes` / `-y`.
+
+**Option B: Install or upgrade only the embedded Agent Skill**
+
+```bash
+ssh-remote install-skill                              # Interactive target picker & diff preview
 ssh-remote install-skill --list                       # Inspect built-in targets & local detection status
 ssh-remote install-skill --target claude,codex --dry-run
 ssh-remote install-skill --target antigravity,cursor --yes
-ssh-remote install-skill --dir /path/to/skills --yes  # Custom directory
+ssh-remote install-skill --dir /path/to/skills --yes  # Custom directory (auto-appends ssh-remote/)
 ```
 
 Built-in detected agent targets:
@@ -121,7 +137,7 @@ Built-in detected agent targets:
 | `cursor` | Cursor | `~/.cursor/skills/ssh-remote` |
 | `opencode` | OpenCode | `~/.config/opencode/skills/ssh-remote` (honors `$XDG_CONFIG_HOME`) |
 
-> **Note:** Interactive prompts are written exclusively to `stderr`, while `stdout` still emits a single JSON object. In non-TTY environments (agents / scripts), pass `--list`, `--dry-run`, or `--yes` so the CLI never blocks.
+> **Note:** Neither `init` nor `install-skill` is blocked by a missing or invalid `policy.toml`. Interactive prompts are written exclusively to `stderr`, while `stdout` still emits a single JSON object. In non-TTY environments (agents / scripts), pass `--list`, `--dry-run`, or `--yes` so the CLI never blocks.
 
 ### 3. Verify Your Setup
 
@@ -256,16 +272,17 @@ On Windows, **running inside WSL as Linux is strongly recommended** for full fun
 cmd/ssh-remote/     CLI entrypoint and flag parsing
 internal/
   app/              hosts / doctor / policy / exec / get / put handlers
+  setup/            guided 4-step init wizard and incremental multi-agent Skill installer
   policy/           policy loading, read-only / command / path guards, size & timeout caps
   runner/           system ssh / scp execution and cross-platform timeout cleanup
   response/         unified JSON envelope and exit-code mapping
   sshconfig/        OpenSSH Host alias and Include parser
   audit/            JSONL redacted audit log & rotation module (reserved, not yet wired into CLI)
   version/          semantic version injection point
-config/             example policy.toml
+config/             example policy.toml and go:embed template export
 docs/               quickstart, spec, ADRs, and design notes
 npm/                @codingox/ssh-remote npm wrapper, staging/publishing scripts, and Node tests
-skill/              installable Agent Skill (SKILL.md + references/)
+skill/              installable Agent Skill (SKILL.md + references/ + go:embed export)
 ```
 
 ```bash

@@ -17,6 +17,7 @@
 - **不占上下文且确定性强**：不是 MCP，不注入长驻 tool schema；每次调用向 `stdout` 输出**单个 JSON 对象**并配机器可读退出码（`0`–`6`），便于 Agent 稳定解析与错误分流。
 - **CLI 层强制安全护栏**：内置高危命令黑名单、只读模式、远端/本机路径隔离、输出与文件大小上限、整体超时清理——规则在二进制层强制执行，而非仅靠提示词约束。
 - **轻量连接复用，非交互 Session**：在 macOS / Linux / WSL 上通过 OpenSSH `ControlMaster` 复用同一 Host 的 SSH 握手加速连续命令，不维护有状态交互 PTY / Session（详见 [ADR-0003](https://github.com/CodingOX/ssh-remote/blob/main/docs/adr/0003-no-session-reuse-daily-ops.md)）。
+- **单二进制内嵌 Skill 与引导式初始化**：通过 Go `go:embed` 将与当前版本完全对齐的 Agent Skill 与 `policy.toml` 模板打进单二进制，一行 `ssh-remote init` 或 `ssh-remote install-skill` 即可完成环境检测、8 类主流 Agent 目录自动探测与按文件增量同步，告别手动拷贝与版本漂移。
 
 ## 快速开始
 
@@ -94,18 +95,33 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 
 ### 2. 引导式初始化与安装 Agent Skill（推荐）
 
-CLI 二进制已通过 `go:embed` 内嵌与当前版本严格对齐的 [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote)（含 `SKILL.md` 与 `references/` 下 4 篇参考手册），**无需手动克隆或复制目录**，按文件增量同步且不会删除目录内用户自定义文件：
+CLI 二进制已通过 `go:embed` 内嵌与当前版本严格对齐的 [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote)（含 `SKILL.md` 与 `references/` 下 4 篇参考手册）以及 `policy.toml` 模板，**无需手动克隆或复制目录**，按文件增量同步且绝不删除目录内用户自定义文件。
+
+**方式 A：运行完整四步引导向导（新上手推荐）**
+
+`ssh-remote init` 会依次引导完成：**① 本机 OpenSSH（`ssh`/`scp`/`ControlMaster`）检查 → ② 自动探测并增量安装 Agent Skill → ③ 检查或生成 `policy.toml`（保持默认 / 标准模板 / 严格只读模板） → ④ 扫描 `~/.ssh/config` Host 并可选执行 `doctor` 连通性验证**：
 
 ```bash
-# 完整四步引导向导：检查本机 OpenSSH → 探测并安装 Skill → 可选生成 policy.toml → 扫描 Host / doctor 验证
+# 终端交互式四步向导（提示走 stderr，最终摘要单 JSON 走 stdout）
 ssh-remote init
 
-# 或仅安装/同步内嵌 Skill（升级 CLI 后同步 Skill 也用此命令）
-ssh-remote install-skill
+# 预览初始化计划，不落盘、不发远端探测
+ssh-remote init --dry-run
+
+# 非交互一键初始化（如安装到 Claude + Codex、启用只读策略并探测指定 Host）
+ssh-remote init --target claude,codex --policy-mode readonly --doctor prod-api --yes
+```
+
+`init` 常用旗标：`--target <ids>`、`--dir <path>`、`--policy-mode <keep|default|readonly>`、`--doctor <host>`、`--skip-skill`、`--skip-policy`、`--skip-doctor`、`--force`（允许非交互覆盖已有 `policy.toml`）、`--dry-run`、`--yes` / `-y`。
+
+**方式 B：仅安装或升级内嵌 Agent Skill**
+
+```bash
+ssh-remote install-skill                              # 终端交互选择目标并预览文件差异
 ssh-remote install-skill --list                       # 查看所有内置支持目标及本机探测状态
 ssh-remote install-skill --target claude,codex --dry-run
 ssh-remote install-skill --target antigravity,cursor --yes
-ssh-remote install-skill --dir /path/to/skills --yes  # 自定义目录
+ssh-remote install-skill --dir /path/to/skills --yes  # 自定义目录（自动补全 ssh-remote 子目录）
 ```
 
 内置探测与支持的 Agent 目录：
@@ -121,7 +137,7 @@ ssh-remote install-skill --dir /path/to/skills --yes  # 自定义目录
 | `cursor` | Cursor | `~/.cursor/skills/ssh-remote` |
 | `opencode` | OpenCode | `~/.config/opencode/skills/ssh-remote`（优先尊重 `$XDG_CONFIG_HOME`） |
 
-> **说明：** 交互式提示仅输出到 `stderr`，`stdout` 仍严格输出单个 JSON 对象；在非 TTY（如被 Agent 或脚本调用）下请传 `--list`、`--dry-run` 或 `--yes`，不会阻塞挂起。
+> **说明：** `init` 与 `install-skill` 均不因缺失或损坏的 `policy.toml` 阻断运行；交互式提示仅输出到 `stderr`，`stdout` 仍严格输出单个 JSON 对象；在非 TTY（如被 Agent 或脚本调用）下请传 `--list`、`--dry-run` 或 `--yes`，不会阻塞挂起。
 
 ### 3. 首次验证
 
@@ -254,16 +270,17 @@ Windows 环境下**优先推荐在 WSL 中按 Linux 使用**以获得完整体�
 cmd/ssh-remote/     CLI 入口与 flag 解析
 internal/
   app/              hosts / doctor / policy / exec / get / put 业务
+  setup/            引导式 init 四步向导与多 Agent Skill 增量同步引擎
   policy/           策略加载、只读/命令/路径校验与限额强制
   runner/           调用系统 ssh / scp 与跨平台进程超时清理
   response/         统一 JSON 信封与退出码映射
   sshconfig/        解析 OpenSSH Host 别名与 Include
   audit/            JSONL 脱敏审计日志与轮转模块（尚未接入 CLI 主流程）
   version/          语义版本号注入点
-config/             policy.toml 示例配置
+config/             policy.toml 示例配置与 go:embed 模板入口
 docs/               快速上手、Spec、ADR 与设计说明
 npm/                @codingox/ssh-remote 多平台 npm 包装壳、组装/发布脚本与 Node 单测
-skill/              可安装的 Agent Skill（SKILL.md + references/）
+skill/              可安装的 Agent Skill（SKILL.md + references/ + go:embed 打包入口）
 ```
 
 ```bash
