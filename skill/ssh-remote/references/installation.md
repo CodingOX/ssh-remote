@@ -76,4 +76,13 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 # .\bin\ssh-remote.exe version
 ```
 
+安装完 CLI 后，可直接运行内置引导向导一键完成环境检查、Skill 安装、`policy.toml` 与 `doctor` 验证：
+
+```bash
+ssh-remote init                              # 终端交互式四步引导
+ssh-remote install-skill --list              # 查看支持的 Agent 目录与本机探测状态
+ssh-remote install-skill --dry-run           # 预览增量同步计划（不落盘）
+ssh-remote install-skill --target claude,codex --yes
+```
+
 > **原生 Windows 兼容提示**：CLI 在 Windows 上会自动关闭 `ControlMaster` 握手复用（`doctor` 中 `mux_enabled` 恒为 `false`，无需也无法在 `policy.toml` 中配置），且超时仅终止主 `ssh.exe`/`scp.exe` 进程。若需完整复用体验，请改用 WSL。

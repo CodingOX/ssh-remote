@@ -92,13 +92,36 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 
 > **前置条件：** 本机需已安装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请在「可选功能」中启用系统自带 OpenSSH 客户端）。
 
-### 2. 安装 Agent Skill（可选）
+### 2. 引导式初始化与安装 Agent Skill（推荐）
 
-将仓库中的整个 [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) 目录（包含 `SKILL.md` 与 `references/` 下 4 篇参考手册）复制到所用 Agent 的 skills 目录：
+CLI 二进制已通过 `go:embed` 内嵌与当前版本严格对齐的 [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote)（含 `SKILL.md` 与 `references/` 下 4 篇参考手册），**无需手动克隆或复制目录**，按文件增量同步且不会删除目录内用户自定义文件：
 
-- **通用项目级**：`<your-repo>/.agents/skills/ssh-remote/`
-- **Claude Code**：`~/.claude/skills/ssh-remote/`
-- **pi**：`~/.pi/agent/skills/ssh-remote/`
+```bash
+# 完整四步引导向导：检查本机 OpenSSH → 探测并安装 Skill → 可选生成 policy.toml → 扫描 Host / doctor 验证
+ssh-remote init
+
+# 或仅安装/同步内嵌 Skill（升级 CLI 后同步 Skill 也用此命令）
+ssh-remote install-skill
+ssh-remote install-skill --list                       # 查看所有内置支持目标及本机探测状态
+ssh-remote install-skill --target claude,codex --dry-run
+ssh-remote install-skill --target antigravity,cursor --yes
+ssh-remote install-skill --dir /path/to/skills --yes  # 自定义目录
+```
+
+内置探测与支持的 Agent 目录：
+
+| 目标 ID | 工具 | 默认安装路径 |
+| :--- | :--- | :--- |
+| `agents` | 通用项目级 | `<cwd>/.agents/skills/ssh-remote` |
+| `claude` | Claude Code | `~/.claude/skills/ssh-remote` |
+| `pi` | pi | `~/.pi/agent/skills/ssh-remote` |
+| `codex` | Codex | `~/.codex/skills/ssh-remote`（优先尊重 `$CODEX_HOME`） |
+| `gemini` | Gemini CLI | `~/.gemini/skills/ssh-remote` |
+| `antigravity` | Antigravity | `~/.gemini/config/skills/ssh-remote` |
+| `cursor` | Cursor | `~/.cursor/skills/ssh-remote` |
+| `opencode` | OpenCode | `~/.config/opencode/skills/ssh-remote`（优先尊重 `$XDG_CONFIG_HOME`） |
+
+> **说明：** 交互式提示仅输出到 `stderr`，`stdout` 仍严格输出单个 JSON 对象；在非 TTY（如被 Agent 或脚本调用）下请传 `--list`、`--dry-run` 或 `--yes`，不会阻塞挂起。
 
 ### 3. 首次验证
 
@@ -118,6 +141,8 @@ ssh-remote exec prod-api -- uptime # 执行一条只读命令，确认返回 ok:
 
 | 子命令 | 说明 |
 | :--- | :--- |
+| `ssh-remote init` | 四步引导式初始化：OpenSSH 检查、安装 Skill、生成 `policy.toml` 与 `doctor` 验证（不因坏配置阻断） |
+| `ssh-remote install-skill` | 安装或增量更新 CLI 内嵌的 Agent Skill（支持 `--list`、`--target`、`--dir`、`--dry-run`、`--yes`） |
 | `ssh-remote version` | 输出版本 JSON（不加载 `policy.toml`） |
 | `ssh-remote hosts` | 列出 `~/.ssh/config` 中非通配 Host 别名与寻址字段 |
 | `ssh-remote doctor <host>` | 检查本机 `ssh` / `scp`、Host 解析、策略与可选连通探测 |

@@ -7,7 +7,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `ok` | 操作是否成功 |
-| `action` | `version`、`hosts`、`doctor`、`policy`、`exec`、`get` 或 `put` |
+| `action` | `init`、`install-skill`、`version`、`hosts`、`doctor`、`policy`、`exec`、`get` 或 `put` |
 | `result` | 随 action 变化的结果 |
 | `error.code` | 失败分类 |
 | `retriable` | 是否适合原参重试 |
@@ -28,6 +28,8 @@
 
 ## result 摘要
 
+- `init`：含 `environment`（OpenSSH 检查）、`skill`（增量安装结果）、`policy`（策略状态/生成结果）与 `ssh`（Host 清单及可选 `doctor` 探测结果）。
+- `install-skill`：`--list` 返回全部内置 Agent 目录及探测状态；安装/预览返回 `bundle_version`、`bundled_files` 与每个目标的文件级变更计划（`create`/`update`/`unchanged`）。
 - `version`：`result.version` 是语义化版本。
 - `hosts`：`result.hosts` 是对象数组；使用 `name` 作为后续命令的 Host 参数。另含 `config_path`。
 - `doctor`：含本机 ssh/scp 检测、`host_found`、解析后的连接字段、`policy_ok`、`mux_enabled` 和可选 `probe`。

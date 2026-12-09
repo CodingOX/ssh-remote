@@ -92,13 +92,36 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 
 > **Prerequisite:** The OpenSSH client (`ssh` and `scp`) must be available on your machine. On Windows 10/11, enable the built-in **OpenSSH Client** optional feature.
 
-### 2. Install the Agent Skill (Optional)
+### 2. Guided Setup & Agent Skill Install (Recommended)
 
-Copy the entire [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) directory (including `SKILL.md` and all 4 guides under `references/`) into your agent's skills directory:
+The CLI binary embeds the exact matching [`skill/ssh-remote/`](https://github.com/CodingOX/ssh-remote/tree/main/skill/ssh-remote) bundle (`SKILL.md` and all 4 guides under `references/`) via `go:embed`—**no manual repo clone or copy needed**. Syncing is file-incremental and never deletes extra user-customized files in the target directory:
 
-- **Project-local**: `<your-repo>/.agents/skills/ssh-remote/`
-- **Claude Code**: `~/.claude/skills/ssh-remote/`
-- **pi**: `~/.pi/agent/skills/ssh-remote/`
+```bash
+# Guided 4-step wizard: OpenSSH check -> detect & install Skill -> optional policy.toml -> Host scan / doctor
+ssh-remote init
+
+# Or install / upgrade only the bundled Agent Skill
+ssh-remote install-skill
+ssh-remote install-skill --list                       # Inspect built-in targets & local detection status
+ssh-remote install-skill --target claude,codex --dry-run
+ssh-remote install-skill --target antigravity,cursor --yes
+ssh-remote install-skill --dir /path/to/skills --yes  # Custom directory
+```
+
+Built-in detected agent targets:
+
+| Target ID | Agent | Default Install Path |
+| :--- | :--- | :--- |
+| `agents` | Project-local (universal) | `<cwd>/.agents/skills/ssh-remote` |
+| `claude` | Claude Code | `~/.claude/skills/ssh-remote` |
+| `pi` | pi | `~/.pi/agent/skills/ssh-remote` |
+| `codex` | Codex | `~/.codex/skills/ssh-remote` (honors `$CODEX_HOME`) |
+| `gemini` | Gemini CLI | `~/.gemini/skills/ssh-remote` |
+| `antigravity` | Antigravity | `~/.gemini/config/skills/ssh-remote` |
+| `cursor` | Cursor | `~/.cursor/skills/ssh-remote` |
+| `opencode` | OpenCode | `~/.config/opencode/skills/ssh-remote` (honors `$XDG_CONFIG_HOME`) |
+
+> **Note:** Interactive prompts are written exclusively to `stderr`, while `stdout` still emits a single JSON object. In non-TTY environments (agents / scripts), pass `--list`, `--dry-run`, or `--yes` so the CLI never blocks.
 
 ### 3. Verify Your Setup
 
@@ -118,6 +141,8 @@ Both `result.ssh_binary` and `result.scp_binary` in `doctor` must be `true` befo
 
 | Subcommand | Description |
 | :--- | :--- |
+| `ssh-remote init` | Guided 4-step onboarding: OpenSSH check, Skill install, `policy.toml` template, and optional `doctor` probe |
+| `ssh-remote install-skill` | Install or incrementally update the embedded Agent Skill (`--list`, `--target`, `--dir`, `--dry-run`, `--yes`) |
 | `ssh-remote version` | Print version JSON (does not load `policy.toml`) |
 | `ssh-remote hosts` | List non-wildcard Host aliases and resolved connection fields from `~/.ssh/config` |
 | `ssh-remote doctor <host>` | Verify local `ssh`/`scp`, Host resolution, policy validity, and optional probe |

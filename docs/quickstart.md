@@ -37,7 +37,14 @@ go build -o bin/ssh-remote ./cmd/ssh-remote
 # Windows 需带 .exe 后缀：go build -o bin/ssh-remote.exe ./cmd/ssh-remote
 ```
 
-前置：本机已装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请启用系统自带 OpenSSH 客户端）。安装后先执行 `ssh-remote doctor <host>`；只有 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 与 npm（`@codingox/ssh-remote` 6+1 包）自动构建发布。
+前置：本机已装 OpenSSH 客户端（`ssh`、`scp`；Windows 10/11 请启用系统自带 OpenSSH 客户端）。安装完 CLI 后，推荐直接运行引导式初始化向导，一次性完成环境检查、Agent Skill 增量安装（支持 `.agents`、Claude Code、pi、Codex、Gemini CLI、Antigravity、Cursor、OpenCode 及自定义目录）、`policy.toml` 模板初始化与 `doctor` 连通性验证：
+
+```bash
+ssh-remote init                    # 终端交互式四步引导
+ssh-remote install-skill --list    # 仅查看支持的 Agent 目录与本机探测状态
+```
+
+如需手动分步配置或排查，可继续按下方步骤操作。只有 `doctor` 返回的 `result.ssh_binary` 和 `result.scp_binary` 都为 `true` 时，才能执行远程操作。tag `vMAJOR.MINOR.PATCH` 会触发 GitHub Release 与 npm（`@codingox/ssh-remote` 6+1 包）自动构建发布。
 
 ## 2. 建立 SSH（一次性）
 

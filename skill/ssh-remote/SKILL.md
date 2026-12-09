@@ -43,6 +43,8 @@ description: >
 
 | 命令 | 用途 |
 | --- | --- |
+| `ssh-remote init` | 四步引导式初始化（OpenSSH 检查、安装 Skill、`policy.toml` 与 `doctor`；非交互加 `--dry-run`/`--yes`） |
+| `ssh-remote install-skill` | 安装或增量更新内嵌 Skill（`--list` / `--target` / `--dir` / `--dry-run` / `--yes`） |
 | `ssh-remote version` | 输出版本；不加载 policy |
 | `ssh-remote hosts` | 列出 SSH Host 与解析后的连接字段 |
 | `ssh-remote doctor <host>` | 检查本地前置、Host 解析、策略与可选连通探测 |
