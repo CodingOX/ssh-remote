@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -301,5 +302,42 @@ func TestSystemRunnerEnvStatusRespectsDisableMux(t *testing.T) {
 	st := (SystemRunner{}).EnvStatus(Options{DisableMux: true})
 	if st.MuxEnabled {
 		t.Fatal("EnvStatus(DisableMux: true) must report MuxEnabled=false")
+	}
+}
+
+func TestMuxEnabledConcurrentSafe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("ControlMaster is disabled on Windows")
+	}
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+
+	const workers = 16
+	const iters = 30
+	errCh := make(chan int, workers*iters)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if !MuxEnabled(Options{}) {
+					errCh <- id
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	if failed := len(errCh); failed > 0 {
+		t.Fatalf("%d concurrent workers observed false MuxEnabled due to control-dir probe race", failed)
+	}
+	entries, err := os.ReadDir(filepath.Join(cache, "ssh-remote"))
+	if err != nil {
+		t.Fatalf("read control dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("control dir left probe files behind: %v", entries)
 	}
 }

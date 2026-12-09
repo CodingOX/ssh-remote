@@ -190,12 +190,14 @@ func SCPPut(ctx context.Context, opt Options, host, localPath, remotePath string
 	return runCaptured(ctx, opt, "scp", args)
 }
 
-func sshBaseArgs(opt Options) []string {
+// openSSHBaseArgs 拼装 ssh 与 scp 共用的非交互、主机密钥、握手超时、连接复用与 -F 参数。
+// modeFlag 区分具体工具特有开关（ssh 为 -T 禁用伪终端，scp 为 -q 静默进度条）。
+func openSSHBaseArgs(opt Options, modeFlag string) []string {
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "ConnectTimeout=10",
-		"-T",
+		modeFlag,
 	}
 	args = append(args, controlMuxArgs(opt)...)
 	if opt.SSHConfig != "" {
@@ -204,19 +206,13 @@ func sshBaseArgs(opt Options) []string {
 	return args
 }
 
+func sshBaseArgs(opt Options) []string {
+	return openSSHBaseArgs(opt, "-T")
+}
+
 func scpBaseArgs(opt Options) []string {
-	// scp 通过 -o 传给底层 ssh
-	args := []string{
-		"-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "ConnectTimeout=10",
-		"-q",
-	}
-	args = append(args, controlMuxArgs(opt)...)
-	if opt.SSHConfig != "" {
-		args = append(args, "-F", opt.SSHConfig)
-	}
-	return args
+	// scp 通过 -o 传给底层 ssh，-q 关闭进度条避免污染 stderr
+	return openSSHBaseArgs(opt, "-q")
 }
 
 // MuxEnabled 报告本次调用是否实际带上 ControlMaster 参数（目录不可写或 DisableMux 时为 false）。
@@ -263,17 +259,18 @@ func controlPathDir() (string, error) {
 	return filepath.Join(base, "ssh-remote"), nil
 }
 
+// ensureControlDir 确保连接复用 socket 目录存在且可写；使用唯一临时文件探测，避免多进程并发互删产生竞态。
 func ensureControlDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	testFile := filepath.Join(dir, ".write-test")
-	f, err := os.Create(testFile)
+	f, err := os.CreateTemp(dir, ".write-test-*")
 	if err != nil {
 		return err
 	}
+	name := f.Name()
 	_ = f.Close()
-	return os.Remove(testFile)
+	return os.Remove(name)
 }
 
 func runCaptured(ctx context.Context, opt Options, bin string, args []string) (*ExecResult, error) {
