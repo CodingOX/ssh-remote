@@ -29,3 +29,6 @@ id_ecdsa*
 # 覆盖率
 coverage.out
 coverage.html
+
+# 本地架构评审与临时草稿
+/.scratch/
