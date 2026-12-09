@@ -227,6 +227,7 @@ ssh-remote put prod-api ./fix.sh /tmp/fix.sh
 | `put` 远端白名单 | `write_allowlist` | `/tmp/`、`~/agent-drop/` |
 | `get` 远端黑名单 | `read_denylist` | `~/.ssh/`、`/etc/shadow`、`authorized_keys`（另硬编码拒读任意 `/.ssh/`） |
 | 本机路径黑名单 | `local_denylist` | `~/.ssh/`（`get` 本机目标另硬编码禁写 `.git/`） |
+| 审计日志（可选） | `audit_log` | `""`（关闭）；设为本机路径（支持 `~/`）后追加脱敏 JSONL，10 MiB × 5 份轮转 |
 
 > **重要：** `policy.toml` 采用**严格校验**（未知键直接报错，防拼写静默失效）；所有列表键（`write_allowlist`、`command_denylist`、`command_allowlist`、`read_denylist`、`local_denylist`）均为**覆盖式替换**，自定义时须保留所需默认条目，改完后可用 `ssh-remote policy` 核对当前生效快照。
 
@@ -258,7 +259,7 @@ Windows 环境下**优先推荐在 WSL 中按 Linux 使用**以获得完整体�
 | 文档 | 内容 |
 | :--- | :--- |
 | [快速上手](https://github.com/CodingOX/ssh-remote/blob/main/docs/quickstart.md) | SSH 建密、`policy.toml` 配置、路径匹配规则与首次验证清单 |
-| [Spec 合同](https://github.com/CodingOX/ssh-remote/blob/main/docs/spec/s2-cli-skill.md) | S2 可验收契约基线与二期规划（`internal/audit/` 接入、目录递归传输等） |
+| [Spec 合同](https://github.com/CodingOX/ssh-remote/blob/main/docs/spec/s2-cli-skill.md) | S2 可验收契约基线与二期规划（目录递归传输、per-host 策略等） |
 | [ADR 架构决策](https://github.com/CodingOX/ssh-remote/tree/main/docs/adr) | 为什么用薄 CLI 封装系统 OpenSSH、JSON 合同与不做交互 Session |
 | [连接复用说明](https://github.com/CodingOX/ssh-remote/blob/main/docs/notes/connection-reuse-vs-session.md) | OpenSSH `ControlMaster` 握手复用 vs 交互 Session 辨析 |
 | [领域术语](https://github.com/CodingOX/ssh-remote/blob/main/CONTEXT.md) | 项目统一领域词表 |
@@ -275,7 +276,7 @@ internal/
   runner/           调用系统 ssh / scp 与跨平台进程超时清理
   response/         统一 JSON 信封与退出码映射
   sshconfig/        解析 OpenSSH Host 别名与 Include
-  audit/            JSONL 脱敏审计日志与轮转模块（尚未接入 CLI 主流程）
+  audit/            JSONL 脱敏审计日志与轮转模块（通过 policy.toml 的 audit_log 可选开启）
   version/          语义版本号注入点
 config/             policy.toml 示例配置与 go:embed 模板入口
 docs/               快速上手、Spec、ADR 与设计说明

@@ -29,7 +29,7 @@
   - 远端目标机一律按 POSIX 语义处理，必须使用 `path` / `cleanPOSIXPath`（`internal/policy/policy.go`），**严禁**对远端路径使用 `filepath.Clean` / `filepath.Dir`。
   - 本机路径在 Windows 上大小写不敏感，路径黑名单校验必须保留 `caseInsensitive` 折叠逻辑。
   - Windows 上自动禁用 `ControlMaster`（`controlMuxArgsForOS`），进程组超时清理按 `//go:build !windows`（`internal/runner/proc_unix.go`）与 `//go:build windows`（`internal/runner/proc_windows.go`）分文件维护。
-- **未接入模块**：`internal/audit/` 当前为独立预留的 JSONL 脱敏与轮转模块，尚未接入 CLI 主流程；改动 `app` 或文档时勿误以为已启用。
+- **可选审计日志**：`internal/audit/` 通过 `policy.toml` 的 `audit_log` 键（默认空即关闭）接入 CLI 统一出口接缝，记录策略受控子命令的脱敏 JSONL（10 MiB × 5 份惰性轮转）；写入失败仅警告 `stderr`，绝不破坏 `stdout` 单 JSON 合同。
 
 ## 必须成对同步的契约面
 

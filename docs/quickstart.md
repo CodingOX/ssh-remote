@@ -105,7 +105,7 @@ cp config/policy.example.toml ~/.config/ssh-remote/policy.toml
 
 ### 3.2 按需修改
 
-合法键共 10 个（完整列表与注释见 `config/policy.example.toml`）：
+合法键共 11 个（完整列表与注释见 `config/policy.example.toml`）：
 
 | 键 | 说明 |
 | :--- | :--- |
@@ -119,6 +119,7 @@ cp config/policy.example.toml ~/.config/ssh-remote/policy.toml
 | `write_allowlist` | put 远端路径白名单（覆盖式） |
 | `read_denylist` | get 远端敏感路径黑名单（覆盖式） |
 | `local_denylist` | put 源 / get 目标本机路径黑名单（覆盖式） |
+| `audit_log` | 可选 JSONL 脱敏审计日志文件路径（空串关闭；支持 `~/`，10 MiB × 5 份轮转） |
 
 没写的键保留内置默认；**写错键名会直接报错**（防拼写静默失效）。
 

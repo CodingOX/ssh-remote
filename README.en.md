@@ -227,6 +227,7 @@ Safe defaults are active even without a config file. Optional overrides live at 
 | Remote `put` allowlist | `write_allowlist` | `/tmp/`, `~/agent-drop/` |
 | Remote `get` denylist | `read_denylist` | `~/.ssh/`, `/etc/shadow`, `authorized_keys` (plus hard-coded block on any `/.ssh/`) |
 | Local path denylist | `local_denylist` | `~/.ssh/` (plus hard-coded block preventing `get` from writing into `.git/`) |
+| Audit log (optional) | `audit_log` | `""` (disabled); set a local path (`~/` supported) to append redacted JSONL with 10 MiB × 5 rotation |
 
 > **Important:** `policy.toml` uses **strict validation** (unknown keys fail fast to catch typos). All list keys (`write_allowlist`, `command_denylist`, `command_allowlist`, `read_denylist`, `local_denylist`) **replace** the built-in defaults rather than appending—always include the defaults you want to keep, and verify with `ssh-remote policy`.
 
@@ -260,7 +261,7 @@ On Windows, **running inside WSL as Linux is strongly recommended** for full fun
 | Document | Scope |
 | :--- | :--- |
 | [Quickstart](https://github.com/CodingOX/ssh-remote/blob/main/docs/quickstart.md) | SSH key setup, `policy.toml` walkthrough, path-matching rules, and verification checklist |
-| [Spec Baseline](https://github.com/CodingOX/ssh-remote/blob/main/docs/spec/s2-cli-skill.md) | S2 acceptance contract and Phase 2 roadmap (`internal/audit/` wiring, recursive transfers, etc.) |
+| [Spec Baseline](https://github.com/CodingOX/ssh-remote/blob/main/docs/spec/s2-cli-skill.md) | S2 acceptance contract and Phase 2 roadmap (recursive transfers, per-host overrides, etc.) |
 | [ADRs](https://github.com/CodingOX/ssh-remote/tree/main/docs/adr) | Architecture decisions (system OpenSSH wrapper, JSON contract, no interactive sessions) |
 | [Handshake Reuse vs Session](https://github.com/CodingOX/ssh-remote/blob/main/docs/notes/connection-reuse-vs-session.md) | Why OpenSSH `ControlMaster` is not an interactive session |
 | [Domain Glossary](https://github.com/CodingOX/ssh-remote/blob/main/CONTEXT.md) | Ubiquitous domain terms |
@@ -277,7 +278,7 @@ internal/
   runner/           system ssh / scp execution and cross-platform timeout cleanup
   response/         unified JSON envelope and exit-code mapping
   sshconfig/        OpenSSH Host alias and Include parser
-  audit/            JSONL redacted audit log & rotation module (reserved, not yet wired into CLI)
+  audit/            JSONL redacted audit log & rotation module (opt-in via policy.toml audit_log)
   version/          semantic version injection point
 config/             example policy.toml and go:embed template export
 docs/               quickstart, spec, ADRs, and design notes

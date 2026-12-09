@@ -33,9 +33,10 @@ write_allowlist = [
 ]
 ```
 
-可配置键：`command_timeout_ms`、`max_output_bytes`、`max_file_bytes`、`max_command_chars`、`read_only`、`command_allowlist`、`command_denylist`、`write_allowlist`、`read_denylist`、`local_denylist`。
+可配置键：`command_timeout_ms`、`max_output_bytes`、`max_file_bytes`、`max_command_chars`、`read_only`、`command_allowlist`、`command_denylist`、`write_allowlist`、`read_denylist`、`local_denylist`、`audit_log`。
 
 - 目录规则：尾随 `/` 表示目录前缀；`~/` 按远端 home 展开；相对路径和 `..` 被拒绝。
 - `read_only=true` 时，`put` 被拒绝，`exec` 只允许 CLI 冻结的只读命令集合且不允许 shell 控制符。
 - 非空 `command_allowlist` 会要求命令匹配正则。
 - `put` 的父目录只有同时落在写白名单中时，CLI 才会自动创建。
+- `audit_log` 默认空（关闭）；设置本机路径（支持 `~/`）后，在每次策略受控子命令退出时追加脱敏 JSONL 记录（10 MiB × 5 份惰性轮转，写失败仅警告 `stderr` 不影响 `stdout` JSON）。
