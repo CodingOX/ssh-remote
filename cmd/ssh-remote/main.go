@@ -110,18 +110,7 @@ func executeCLIWithIO(cfg *app.Config, sub string, rest []string, stdin io.Reade
 	}
 
 	if err := cfg.LoadPolicy(); err != nil {
-		return response.Envelope{
-			OK:        false,
-			Action:    sub,
-			Retriable: response.RetriableFor(response.CodeUsage, false),
-			Error:     &response.ErrorBody{Code: response.CodeUsage, Message: "policy: " + err.Error()},
-			Meta: response.Meta{
-				Version:   version.Version,
-				Host:      nil,
-				TimeoutMs: 0,
-			},
-			Result: nil,
-		}
+		return response.Fail(sub, response.CodeUsage, "policy: "+err.Error(), response.MetaOptions{}, nil)
 	}
 
 	switch sub {
@@ -211,34 +200,11 @@ func writeMeta(sub string) {
 
 // versionEnv 构造 version 子命令的 JSON 信封（action=version，result 含 CLI 版本）。
 func versionEnv() response.Envelope {
-	return response.Envelope{
-		OK:        true,
-		Action:    "version",
-		Retriable: response.RetriableFor("", true),
-		Error:     nil,
-		Meta: response.Meta{
-			Version:   version.Version,
-			Host:      nil,
-			TimeoutMs: 0,
-		},
-		Result: response.MustResult(map[string]string{"version": version.Version}),
-	}
+	return response.OK("version", response.MetaOptions{}, map[string]string{"version": version.Version})
 }
 
 func usageEnv(action, msg string) response.Envelope {
-	code := response.CodeUsage
-	return response.Envelope{
-		OK:        false,
-		Action:    action,
-		Retriable: response.RetriableFor(code, false),
-		Error:     &response.ErrorBody{Code: code, Message: msg},
-		Meta: response.Meta{
-			Version:   version.Version,
-			Host:      nil,
-			TimeoutMs: 0,
-		},
-		Result: nil,
-	}
+	return response.Fail(action, response.CodeUsage, msg, response.MetaOptions{}, nil)
 }
 
 func writeUsage(msg string) {

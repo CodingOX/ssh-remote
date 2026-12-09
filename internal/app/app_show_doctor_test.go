@@ -307,3 +307,86 @@ func TestDoctorEmptyHostUsage(t *testing.T) {
 		t.Fatalf("want usage, got %+v", env.Error)
 	}
 }
+
+func TestConfigLoadPolicyIsIdempotent(t *testing.T) {
+	t.Parallel()
+	badPolicy := filepath.Join(t.TempDir(), "broken.toml")
+	if err := os.WriteFile(badPolicy, []byte("unknown_key_xyz = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	existing := policy.Default()
+	existing.ReadOnly = true
+	cfg := &Config{
+		PolicyPath: badPolicy,
+		Policy:     existing,
+	}
+	// Policy 已存在时 LoadPolicy 应直接复用而非重复读盘覆盖
+	if err := cfg.LoadPolicy(); err != nil {
+		t.Fatalf("idempotent LoadPolicy should reuse existing Policy, got err: %v", err)
+	}
+	if cfg.Policy != existing || !cfg.Policy.ReadOnly {
+		t.Fatal("existing Policy pointer/state must be preserved")
+	}
+
+	// PolicyPath 为空时幂等调用仍补齐默认路径
+	cfgNoPath := &Config{Policy: existing}
+	if err := cfgNoPath.LoadPolicy(); err != nil {
+		t.Fatalf("LoadPolicy without path: %v", err)
+	}
+	if cfgNoPath.PolicyPath != policy.DefaultPolicyPath() {
+		t.Fatalf("PolicyPath=%q want %q", cfgNoPath.PolicyPath, policy.DefaultPolicyPath())
+	}
+}
+
+func TestShowPolicyReturnsUsageOnBrokenPolicyFile(t *testing.T) {
+	t.Parallel()
+	badPolicy := filepath.Join(t.TempDir(), "broken.toml")
+	if err := os.WriteFile(badPolicy, []byte("unknown_key_xyz = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := ShowPolicy(&Config{PolicyPath: badPolicy})
+	if env.OK {
+		t.Fatal("expected failure on broken policy.toml")
+	}
+	if env.Error == nil || env.Error.Code != response.CodeUsage {
+		t.Fatalf("want error.code=%s (consistent with CLI entry), got %+v", response.CodeUsage, env.Error)
+	}
+	if env.Meta.TimeoutMs != policy.Default().CommandTimeoutMs {
+		t.Fatalf("meta.timeout_ms=%d want default %d", env.Meta.TimeoutMs, policy.Default().CommandTimeoutMs)
+	}
+}
+
+func TestDoctorSafeWhenPolicyNil(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("Host prod-api\n  User deploy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		SSHConfig: path,
+		Policy:    nil,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
+	}
+	env := Doctor(cfg, "prod-api")
+	if !env.OK {
+		t.Fatalf("expected ok with nil Policy, got %+v", env.Error)
+	}
+	if env.Meta.TimeoutMs != policy.Default().CommandTimeoutMs {
+		t.Fatalf("meta.timeout_ms=%d want %d", env.Meta.TimeoutMs, policy.Default().CommandTimeoutMs)
+	}
+	var res struct {
+		PolicyOK bool `json:"policy_ok"`
+	}
+	if err := json.Unmarshal(env.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.PolicyOK {
+		t.Fatal("policy_ok=true, want false when Policy is nil")
+	}
+}

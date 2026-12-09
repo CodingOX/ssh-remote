@@ -112,33 +112,11 @@ func (p *Prompter) confirm(prompt string, defaultYes bool) (bool, error) {
 }
 
 func setupFail(action, host, code, msg string) response.Envelope {
-	return response.Envelope{
-		OK:        false,
-		Action:    action,
-		Retriable: response.RetriableFor(code, false),
-		Error:     &response.ErrorBody{Code: code, Message: msg},
-		Meta: response.Meta{
-			Version:   version.Version,
-			Host:      response.HostPtr(host),
-			TimeoutMs: 0,
-		},
-		Result: nil,
-	}
+	return response.Fail(action, code, msg, response.MetaOptions{Host: host}, nil)
 }
 
 func setupOK(action, host string, result any) response.Envelope {
-	return response.Envelope{
-		OK:        true,
-		Action:    action,
-		Retriable: response.RetriableFor("", true),
-		Error:     nil,
-		Meta: response.Meta{
-			Version:   version.Version,
-			Host:      response.HostPtr(host),
-			TimeoutMs: 0,
-		},
-		Result: response.MustResult(result),
-	}
+	return response.OK(action, response.MetaOptions{Host: host}, result)
 }
 
 // RunInstallSkill 执行 install-skill 子命令（支持 --list、交互引导、--dry-run 与 --yes）。

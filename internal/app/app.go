@@ -15,7 +15,6 @@ import (
 	"github.com/CodingOX/ssh-remote/internal/response"
 	"github.com/CodingOX/ssh-remote/internal/runner"
 	"github.com/CodingOX/ssh-remote/internal/sshconfig"
-	"github.com/CodingOX/ssh-remote/internal/version"
 )
 
 // Runner 定义 app 依赖的系统 OpenSSH 执行与环境探测接缝。
@@ -44,19 +43,22 @@ func (c *Config) runner() Runner {
 	return runner.SystemRunner{}
 }
 
-// LoadPolicy 加载策略到 cfg。
+// LoadPolicy 幂等加载生效策略到 cfg（Policy 已就绪时直接复用，仅补齐默认 PolicyPath；文件缺失则用内置默认）。
 func (c *Config) LoadPolicy() error {
 	path := c.PolicyPath
 	if path == "" {
 		path = policy.DefaultPolicyPath()
 	}
-	p, err := policy.Load(path)
-	if err != nil {
-		return err
+	if c.Policy == nil {
+		p, err := policy.Load(path)
+		if err != nil {
+			return err
+		}
+		c.Policy = p
 	}
-	c.Policy = p
-	// 记录实际使用的路径（文件可不存在）
-	c.PolicyPath = path
+	if c.PolicyPath == "" {
+		c.PolicyPath = path
+	}
 	return nil
 }
 
@@ -83,35 +85,19 @@ func (c *Config) runnerOpt() runner.Options {
 	}
 }
 
-func baseMeta(host string, timeout time.Duration, truncated bool) response.Meta {
-	return response.Meta{
-		Version:   version.Version,
-		Host:      response.HostPtr(host),
-		TimeoutMs: timeout.Milliseconds(),
-		Truncated: truncated,
-	}
-}
-
 func fail(action, host, code, msg string, timeout time.Duration, result any) response.Envelope {
-	return response.Envelope{
-		OK:        false,
-		Action:    action,
-		Retriable: response.RetriableFor(code, false),
-		Error:     &response.ErrorBody{Code: code, Message: msg},
-		Meta:      baseMeta(host, timeout, false),
-		Result:    response.MustResult(result),
-	}
+	return response.Fail(action, code, msg, response.MetaOptions{
+		Host:    host,
+		Timeout: timeout,
+	}, result)
 }
 
 func okEnv(action, host string, timeout time.Duration, truncated bool, result any) response.Envelope {
-	return response.Envelope{
-		OK:        true,
-		Action:    action,
-		Retriable: response.RetriableFor("", true),
-		Error:     nil,
-		Meta:      baseMeta(host, timeout, truncated),
-		Result:    response.MustResult(result),
-	}
+	return response.OK(action, response.MetaOptions{
+		Host:      host,
+		Timeout:   timeout,
+		Truncated: truncated,
+	}, result)
 }
 
 // lazyRemoteHome 返回单次调用内带缓存的远端 $HOME 惰性解析器（仅当 policy 需要展开 ~/ 时才发 SSH）。
@@ -211,34 +197,12 @@ func ensureRemoteParent(ctx context.Context, c *Config, host, remotePath string,
 	return nil
 }
 
-// ensureEffectivePolicy 保证 cfg 上有生效策略与 policy_path（文件缺失时用内置默认）。
-func (c *Config) ensureEffectivePolicy() (*policy.Policy, string, error) {
-	path := c.PolicyPath
-	if path == "" {
-		path = policy.DefaultPolicyPath()
-	}
-	if c.Policy == nil {
-		p, err := policy.Load(path)
-		if err != nil {
-			return nil, path, err
-		}
-		c.Policy = p
-	}
-	if c.PolicyPath == "" {
-		c.PolicyPath = path
-	}
-	return c.Policy, c.PolicyPath, nil
-}
-
 // ShowPolicy 返回当前生效策略快照（不回显密钥；denylist 为完整 pattern 列表）。
 func ShowPolicy(c *Config) response.Envelope {
-	p, path, err := c.ensureEffectivePolicy()
-	if err != nil {
-		to := time.Duration(policy.Default().CommandTimeoutMs) * time.Millisecond
-		return fail("policy", "", response.CodeInternal, err.Error(), to, nil)
+	if err := c.LoadPolicy(); err != nil {
+		return fail("policy", "", response.CodeUsage, "policy: "+err.Error(), c.timeout(), nil)
 	}
-	to := c.timeout()
-	return okEnv("policy", "", to, false, p.Snapshot(path))
+	return okEnv("policy", "", c.timeout(), false, c.Policy.Snapshot(c.PolicyPath))
 }
 
 // doctorResult 诊断报告冻结形状（空字段保留键）。
@@ -317,10 +281,7 @@ func probeHost(ctx context.Context, c *Config, host string, result map[string]an
 
 // Doctor 对指定 Host 做非破坏性诊断（不读 IdentityFile、不回显密钥）。
 func Doctor(c *Config, host string) response.Envelope {
-	to := time.Duration(policy.Default().CommandTimeoutMs) * time.Millisecond
-	if c.Policy != nil {
-		to = c.timeout()
-	}
+	to := c.timeout()
 	if host == "" {
 		return fail("doctor", "", response.CodeUsage, "host is required", to, doctorResult("", c, nil))
 	}
@@ -420,24 +381,19 @@ func ExecCommand(c *Config, host, command string) response.Envelope {
 		"workdir":   workdir,
 	}
 
+	meta := response.MetaOptions{Host: host, Timeout: to, Truncated: res.Truncated}
 	if res.TimedOut {
-		env := fail("exec", host, response.CodeTimeout, "command timed out", to, result)
-		env.Meta.Truncated = res.Truncated
-		return env
+		return response.Fail("exec", response.CodeTimeout, "command timed out", meta, result)
 	}
 	if res.ConnectErr {
-		env := fail("exec", host, response.CodeConnect,
-			fmt.Sprintf("ssh connect failed: %s", strings.TrimSpace(res.Stderr)), to, result)
-		env.Meta.Truncated = res.Truncated
-		return env
+		return response.Fail("exec", response.CodeConnect,
+			fmt.Sprintf("ssh connect failed: %s", strings.TrimSpace(res.Stderr)), meta, result)
 	}
 	if res.ExitCode != 0 {
-		env := fail("exec", host, response.CodeRemoteExit,
-			fmt.Sprintf("remote exit code %d", res.ExitCode), to, result)
-		env.Meta.Truncated = res.Truncated
-		return env
+		return response.Fail("exec", response.CodeRemoteExit,
+			fmt.Sprintf("remote exit code %d", res.ExitCode), meta, result)
 	}
-	return okEnv("exec", host, to, res.Truncated, result)
+	return response.OK("exec", meta, result)
 }
 
 // Get 下载远程文件。

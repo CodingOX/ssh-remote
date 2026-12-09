@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"time"
+
+	"github.com/CodingOX/ssh-remote/internal/version"
 )
 
 // 进程退出码（Spec §6）
@@ -106,16 +109,60 @@ func WriteAndExit(env Envelope) {
 	os.Exit(ExitInternal)
 }
 
-// HostPtr 辅助：空串表示 null host。
-func HostPtr(host string) *string {
+// MetaOptions 描述构造信封时调用方提供的可变运行元数据（Version 由本包统一填充）。
+type MetaOptions struct {
+	Host      string
+	Timeout   time.Duration
+	Truncated bool
+}
+
+// OK 构造业务成功信封：在构造期强制锁定 OK=true、Error=nil、Retriable=false 与当前 CLI Version。
+func OK(action string, opt MetaOptions, result any) Envelope {
+	return Envelope{
+		OK:        true,
+		Action:    action,
+		Retriable: RetriableFor("", true),
+		Error:     nil,
+		Meta:      buildMeta(opt),
+		Result:    mustResult(result),
+	}
+}
+
+// Fail 构造业务失败信封：在构造期强制锁定 OK=false、ErrorBody、按错误码推导的 Retriable 与当前 CLI Version。
+// 若 code 为空则兜底归为 CodeInternal，避免产生缺少错误码的非法失败信封。
+func Fail(action, code, msg string, opt MetaOptions, result any) Envelope {
+	if code == "" {
+		code = CodeInternal
+	}
+	return Envelope{
+		OK:        false,
+		Action:    action,
+		Retriable: RetriableFor(code, false),
+		Error:     &ErrorBody{Code: code, Message: msg},
+		Meta:      buildMeta(opt),
+		Result:    mustResult(result),
+	}
+}
+
+func buildMeta(opt MetaOptions) Meta {
+	return Meta{
+		Version:   version.Version,
+		Host:      hostPtr(opt.Host),
+		TimeoutMs: opt.Timeout.Milliseconds(),
+		Truncated: opt.Truncated,
+	}
+}
+
+// hostPtr 辅助：空串表示 null host。
+func hostPtr(host string) *string {
 	if host == "" {
 		return nil
 	}
 	return &host
 }
 
-// MustResult 将任意可 JSON 序列化值转为 RawMessage。
-func MustResult(v any) json.RawMessage {
+// mustResult 将任意可 JSON 序列化值转为 RawMessage。
+func mustResult(v any) json.RawMessage {
 	if v == nil {
 		return nil
 	}
