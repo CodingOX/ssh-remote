@@ -11,6 +11,7 @@ import (
 
 	"github.com/CodingOX/ssh-remote/internal/app"
 	"github.com/CodingOX/ssh-remote/internal/response"
+	"github.com/CodingOX/ssh-remote/internal/setup"
 	"github.com/CodingOX/ssh-remote/internal/version"
 )
 
@@ -465,5 +466,71 @@ func TestExecuteCLIExecStdinEnforcesPolicy(t *testing.T) {
 	)
 	if env.OK || env.Error == nil || env.Error.Code != response.CodeUsage {
 		t.Fatalf("char device stdin: got ok=%v err=%+v want usage", env.OK, env.Error)
+	}
+}
+
+func TestParseInstallSkillAndInitFlags(t *testing.T) {
+	sOpt, err := parseInstallSkill([]string{"--target", "claude,codex", "--dir=/tmp/custom", "--dry-run", "-y"})
+	if err != nil {
+		t.Fatalf("parseInstallSkill: %v", err)
+	}
+	if len(sOpt.Targets) != 1 || sOpt.Targets[0] != "claude,codex" || len(sOpt.CustomDirs) != 1 || !sOpt.DryRun || !sOpt.Yes {
+		t.Fatalf("unexpected install-skill opt: %+v", sOpt)
+	}
+	if _, err := parseInstallSkill([]string{"--unknown"}); err == nil {
+		t.Fatal("want error on unknown install-skill flag")
+	}
+	if _, err := parseInstallSkill([]string{"extra-pos"}); err == nil {
+		t.Fatal("want error on positional arg for install-skill")
+	}
+
+	cfg := &app.Config{}
+	iOpt, err := parseInit(cfg, []string{
+		"--config", "/tmp/sshcfg",
+		"--policy", "/tmp/p.toml",
+		"--target=antigravity,cursor",
+		"--policy-mode", "readonly",
+		"--doctor", "prod-api",
+		"--force",
+		"--yes",
+	})
+	if err != nil {
+		t.Fatalf("parseInit: %v", err)
+	}
+	if cfg.SSHConfig != "/tmp/sshcfg" || cfg.PolicyPath != "/tmp/p.toml" {
+		t.Fatalf("global flags not applied to cfg: %+v", cfg)
+	}
+	if iOpt.PolicyMode != "readonly" || iOpt.DoctorHost != "prod-api" || !iOpt.Force || !iOpt.Yes {
+		t.Fatalf("unexpected init opt: %+v", iOpt)
+	}
+}
+
+func TestInstallSkillAndInitBypassBrokenPolicy(t *testing.T) {
+	// 与 version/help 一致：损坏的 policy.toml 不得阻断 install-skill 或 init 入口。
+	dir := t.TempDir()
+	badPolicy := filepath.Join(dir, "bad.toml")
+	if err := os.WriteFile(badPolicy, []byte("unknown_key_xyz = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := setup.Env{HomeDir: dir, WorkDir: dir, GOOS: "darwin"}
+	var errBuf bytes.Buffer
+
+	res1 := executeCLIWithIO(&app.Config{PolicyPath: badPolicy}, "install-skill", []string{"--list"}, nil, false, &errBuf, env)
+	if !res1.OK || res1.Action != "install-skill" {
+		t.Fatalf("install-skill --list blocked by broken policy: %+v", res1)
+	}
+
+	res2 := executeCLIWithIO(&app.Config{PolicyPath: badPolicy}, "init", []string{"--dry-run", "--skip-skill", "--skip-doctor"}, nil, false, &errBuf, env)
+	if !res2.OK || res2.Action != "init" {
+		t.Fatalf("init --dry-run blocked by broken policy: %+v", res2)
+	}
+	var initPayload map[string]any
+	if err := json.Unmarshal(res2.Result, &initPayload); err != nil {
+		t.Fatal(err)
+	}
+	polSection := initPayload["policy"].(map[string]any)
+	if polSection["valid"] != false {
+		t.Fatalf("expected broken policy to be reported as valid=false, got %+v", polSection)
 	}
 }

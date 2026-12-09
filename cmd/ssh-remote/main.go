@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/CodingOX/ssh-remote/internal/app"
+	"github.com/CodingOX/ssh-remote/internal/policy"
 	"github.com/CodingOX/ssh-remote/internal/response"
+	"github.com/CodingOX/ssh-remote/internal/setup"
 	"github.com/CodingOX/ssh-remote/internal/version"
 )
 
@@ -27,7 +29,7 @@ func main() {
 		return
 	}
 	if len(args) == 0 {
-		writeUsage("subcommand required: hosts | exec | get | put | policy | doctor")
+		writeUsage("subcommand required: init | install-skill | hosts | exec | get | put | policy | doctor")
 		return
 	}
 
@@ -44,6 +46,35 @@ func main() {
 // executeCLI 先解析子命令及子命令位置上的旗标，再加载 policy 并分派执行。
 // 这样放在子命令之后的 `--policy` / `--config` / `--timeout` / `--workdir` 也能生效。
 func executeCLI(cfg *app.Config, sub string, rest []string, stdin io.Reader, stdinIsCharDev bool) response.Envelope {
+	return executeCLIWithIO(cfg, sub, rest, stdin, stdinIsCharDev, os.Stderr, setup.DefaultEnv())
+}
+
+// executeCLIWithIO 允许测试注入 stderr 缓冲与隔离路径环境，避免污染真实 $HOME。
+func executeCLIWithIO(cfg *app.Config, sub string, rest []string, stdin io.Reader, stdinIsCharDev bool, errOut io.Writer, env setup.Env) response.Envelope {
+	// init / install-skill 不强制预加载 policy.toml，避免首次使用或坏配置阻断初始化与排障。
+	switch sub {
+	case "install-skill":
+		opt, err := parseInstallSkill(rest)
+		if err != nil {
+			return usageEnv("install-skill", err.Error())
+		}
+		opt.Env = env
+		opt.Interactive = stdinIsCharDev && !opt.Yes && !opt.DryRun && !opt.ListOnly
+		opt.In = stdin
+		opt.ErrOut = errOut
+		return setup.RunInstallSkill(opt)
+	case "init":
+		opt, err := parseInit(cfg, rest)
+		if err != nil {
+			return usageEnv("init", err.Error())
+		}
+		opt.Env = env
+		opt.Interactive = stdinIsCharDev && !opt.Yes && !opt.DryRun
+		opt.In = stdin
+		opt.ErrOut = errOut
+		return setup.RunInit(cfg, opt)
+	}
+
 	var (
 		execArg    execSpec
 		getHost    string
@@ -130,7 +161,7 @@ func isCharDevice(f *os.File) bool {
 }
 
 // readCommandFromStdin 从 stdin 读取原样远端命令字符串（配合 heredoc `<<'EOF'` 消除本机 shell 引号转义）。
-// 读取上限做有界截断以防超大输入撑爆内存，真实长度限制仍交由 policy.CheckCommandLength 报 policy_denied。
+// 读取上限做有界截断以防超大输入撑爆内存，真实长度限制仍交由 policy.CheckExec 报 policy_denied。
 func readCommandFromStdin(r io.Reader, isCharDev bool, maxChars int) (string, error) {
 	if isCharDev {
 		return "", fmt.Errorf("--stdin requires piped, file, or heredoc input")
@@ -139,7 +170,7 @@ func readCommandFromStdin(r io.Reader, isCharDev bool, maxChars int) (string, er
 		return "", fmt.Errorf("command from stdin is empty")
 	}
 	if maxChars <= 0 {
-		maxChars = 5000
+		maxChars = policy.DefaultMaxCommandChars
 	}
 	// 预留少量余量覆盖末尾换行与超限判定，避免精确等于 maxChars 且带末尾换行时误判。
 	const slack = 4096
@@ -218,6 +249,8 @@ func helpText() string {
 	return `ssh-remote — thin OpenSSH wrapper for agent skills (S2)
 
 Usage:
+  ssh-remote init [init-flags] [flags]
+  ssh-remote install-skill [skill-flags]
   ssh-remote hosts [flags]
   ssh-remote exec [flags] <host> [flags] -- <command...>
   ssh-remote exec [flags] <host> [flags] --stdin
@@ -225,13 +258,27 @@ Usage:
   ssh-remote put  [flags] <host> <local-path> <remote-path>
   ssh-remote policy [flags]
   ssh-remote doctor [flags] <host>
+  ssh-remote version
 
-Flags (accepted before or after subcommand; before -- for exec):
+Global flags (accepted before or after subcommand; before -- for exec):
   --config <path>    ssh config file (-F)
   --policy <path>    policy.toml path
   --timeout <dur>    e.g. 30s, 2m
   --workdir <path>   remote cd before exec
   --stdin            exec only: read exact command from stdin (e.g. <<'EOF')
+
+Init / install-skill flags:
+  --list             install-skill: list built-in agent targets and detection status
+  --target <ids>     comma-separated targets (agents,claude,pi,codex,gemini,antigravity,cursor,opencode,all)
+  --dir <path>       custom skill directory (repeatable)
+  --dry-run          preview planned changes without writing files or probing remote hosts
+  --yes, -y          run non-interactively without confirmation prompts
+  --policy-mode <m>  init only: keep | default | readonly
+  --doctor <host>    init only: run doctor probe for the specified host
+  --skip-skill       init only: skip agent skill installation step
+  --skip-policy      init only: skip policy.toml step
+  --skip-doctor      init only: skip doctor probe step
+  --force            init only: allow overwriting existing policy.toml in non-interactive mode
 `
 }
 
@@ -514,4 +561,137 @@ func parseDoctor(cfg *app.Config, args []string) (host string, err error) {
 		return "", fmt.Errorf("usage: doctor [flags] <host>")
 	}
 	return pos[0], nil
+}
+
+func parseInstallSkill(args []string) (setup.InstallSkillOptions, error) {
+	var opt setup.InstallSkillOptions
+	takeVal := func(name string, i int) (string, int, error) {
+		if i+1 >= len(args) {
+			return "", i, fmt.Errorf("missing value for %s", name)
+		}
+		return args[i+1], i + 2, nil
+	}
+	for i := 0; i < len(args); {
+		a := args[i]
+		switch {
+		case a == "--list":
+			opt.ListOnly = true
+			i++
+		case a == "--dry-run":
+			opt.DryRun = true
+			i++
+		case a == "--yes" || a == "-y":
+			opt.Yes = true
+			i++
+		case a == "--target":
+			v, next, err := takeVal("--target", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.Targets = append(opt.Targets, v)
+			i = next
+		case strings.HasPrefix(a, "--target="):
+			opt.Targets = append(opt.Targets, strings.TrimPrefix(a, "--target="))
+			i++
+		case a == "--dir":
+			v, next, err := takeVal("--dir", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.CustomDirs = append(opt.CustomDirs, v)
+			i = next
+		case strings.HasPrefix(a, "--dir="):
+			opt.CustomDirs = append(opt.CustomDirs, strings.TrimPrefix(a, "--dir="))
+			i++
+		case strings.HasPrefix(a, "-"):
+			return opt, fmt.Errorf("unknown flag for install-skill: %s", a)
+		default:
+			return opt, fmt.Errorf("unexpected argument for install-skill: %s", a)
+		}
+	}
+	return opt, nil
+}
+
+func parseInit(cfg *app.Config, args []string) (setup.InitOptions, error) {
+	var opt setup.InitOptions
+	takeVal := func(name string, i int) (string, int, error) {
+		if i+1 >= len(args) {
+			return "", i, fmt.Errorf("missing value for %s", name)
+		}
+		return args[i+1], i + 2, nil
+	}
+	for i := 0; i < len(args); {
+		a := args[i]
+		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
+			return opt, err
+		} else if ok {
+			i = next
+			continue
+		}
+		switch {
+		case a == "--dry-run":
+			opt.DryRun = true
+			i++
+		case a == "--yes" || a == "-y":
+			opt.Yes = true
+			i++
+		case a == "--force":
+			opt.Force = true
+			i++
+		case a == "--skip-skill":
+			opt.SkipSkill = true
+			i++
+		case a == "--skip-policy":
+			opt.SkipPolicy = true
+			i++
+		case a == "--skip-doctor":
+			opt.SkipDoctor = true
+			i++
+		case a == "--target":
+			v, next, err := takeVal("--target", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.Targets = append(opt.Targets, v)
+			i = next
+		case strings.HasPrefix(a, "--target="):
+			opt.Targets = append(opt.Targets, strings.TrimPrefix(a, "--target="))
+			i++
+		case a == "--dir":
+			v, next, err := takeVal("--dir", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.CustomDirs = append(opt.CustomDirs, v)
+			i = next
+		case strings.HasPrefix(a, "--dir="):
+			opt.CustomDirs = append(opt.CustomDirs, strings.TrimPrefix(a, "--dir="))
+			i++
+		case a == "--policy-mode":
+			v, next, err := takeVal("--policy-mode", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.PolicyMode = v
+			i = next
+		case strings.HasPrefix(a, "--policy-mode="):
+			opt.PolicyMode = strings.TrimPrefix(a, "--policy-mode=")
+			i++
+		case a == "--doctor":
+			v, next, err := takeVal("--doctor", i)
+			if err != nil {
+				return opt, err
+			}
+			opt.DoctorHost = v
+			i = next
+		case strings.HasPrefix(a, "--doctor="):
+			opt.DoctorHost = strings.TrimPrefix(a, "--doctor=")
+			i++
+		case strings.HasPrefix(a, "-"):
+			return opt, fmt.Errorf("unknown flag for init: %s", a)
+		default:
+			return opt, fmt.Errorf("unexpected argument for init: %s", a)
+		}
+	}
+	return opt, nil
 }
