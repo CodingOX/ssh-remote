@@ -8,6 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"time"
+
+	"github.com/CodingOX/ssh-remote/internal/response"
 )
 
 // 默认轮转参数（单条记录约 300B，10MiB ≈ 3 万条，5 份封顶 ~50MiB）。
@@ -29,6 +33,49 @@ type Record struct {
 	DurMs     int64  `json:"dur_ms"`              // 耗时（毫秒）
 	Truncated bool   `json:"truncated,omitempty"` // 输出是否被截断
 	Err       string `json:"err,omitempty"`       // 错误消息（失败时）
+}
+
+// RecordFromEnvelope 直接从 response.Envelope 同源派生脱敏后的审计记录，
+// 保证 Action / Host / ExitCode / Truncated / Err 与 CLI JSON 合同一致，且 Cmd 强制经过 Redact。
+func RecordFromEnvelope(env response.Envelope, rawCmd string, dur time.Duration) Record {
+	host := ""
+	if env.Meta.Host != nil {
+		host = *env.Meta.Host
+	}
+	exitCode := response.ExitOK
+	errMsg := ""
+	if !env.OK {
+		if env.Error != nil {
+			exitCode = response.ExitForCode(env.Error.Code)
+			errMsg = env.Error.Message
+		} else {
+			exitCode = response.ExitInternal
+		}
+	}
+	return Record{
+		TS:        time.Now().Format(time.RFC3339),
+		Action:    env.Action,
+		Host:      host,
+		Cmd:       Redact(rawCmd),
+		ExitCode:  exitCode,
+		DurMs:     dur.Milliseconds(),
+		Truncated: env.Meta.Truncated,
+		Err:       errMsg,
+	}
+}
+
+// ExpandPath 规范化并按需展开 audit_log 中的本机 ~/ 前缀；空白字符串返回空（视为未启用审计）。
+func ExpandPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }
 
 // Append 追加一条记录到 path（JSONL，一行一条）。

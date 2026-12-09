@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/CodingOX/ssh-remote/internal/app"
+	"github.com/CodingOX/ssh-remote/internal/audit"
 	"github.com/CodingOX/ssh-remote/internal/policy"
 	"github.com/CodingOX/ssh-remote/internal/response"
 	"github.com/CodingOX/ssh-remote/internal/setup"
@@ -22,120 +23,239 @@ type execSpec struct {
 	useStdin bool
 }
 
-func main() {
-	cfg, args, err := parseGlobal(os.Args[1:])
-	if err != nil {
-		writeUsage(err.Error())
-		return
-	}
-	if len(args) == 0 {
-		writeUsage("subcommand required: init | install-skill | hosts | exec | get | put | policy | doctor")
-		return
-	}
-
-	// version / help 不依赖 policy，避免坏 policy.toml 挡住排障入口
-	if isMetaSub(args[0]) {
-		writeMeta(args[0])
-		return
-	}
-
-	env := executeCLI(cfg, args[0], args[1:], os.Stdin, isCharDevice(os.Stdin))
-	response.WriteAndExit(env)
+// cliRuntime 聚合单次 CLI 调用的外部 I/O 与依赖注入点，便于 runCLI 端到端单测。
+type cliRuntime struct {
+	stdin          io.Reader
+	stdinIsCharDev bool
+	errOut         io.Writer
+	setupEnv       setup.Env
+	runner         app.Runner // 为 nil 时由 app 默认使用 runner.SystemRunner
 }
 
-// executeCLI 先解析子命令及子命令位置上的旗标，再加载 policy 并分派执行。
-// 这样放在子命令之后的 `--policy` / `--config` / `--timeout` / `--workdir` 也能生效。
+// cliOutcome 表示一次 CLI 调度的最终出口：help 写 stderr 并以 0 退出，其余一律写单 JSON 到 stdout。
+type cliOutcome struct {
+	helpText string
+	env      response.Envelope
+}
+
+// cliInvocation 描述解析完成后的单个可执行子命令，将解析与策略加载/执行彻底解耦。
+// run 返回响应信封与供审计脱敏的原始操作描述（无需审计的子命令可返回空串）。
+type cliInvocation struct {
+	sub         string
+	needsPolicy bool
+	isHelp      bool
+	run         func(cfg *app.Config, rt cliRuntime) (response.Envelope, string)
+}
+
+func main() {
+	out := runCLI(os.Args[1:], cliRuntime{
+		stdin:          os.Stdin,
+		stdinIsCharDev: isCharDevice(os.Stdin),
+		errOut:         os.Stderr,
+		setupEnv:       setup.DefaultEnv(),
+	})
+	if out.helpText != "" {
+		fmt.Fprint(os.Stderr, out.helpText)
+		os.Exit(0)
+	}
+	response.WriteAndExit(out.env)
+}
+
+// runCLI 是完整 argv 的统一可测入口：依次解析前置全局旗标、子命令与后置旗标，
+// 按子命令契约决定是否加载 policy.toml（version / help / init / install-skill 绝不被坏配置阻断）。
+func runCLI(argv []string, rt cliRuntime) cliOutcome {
+	cfg, args, err := parseGlobal(argv)
+	if err != nil {
+		return cliOutcome{env: usageEnv("usage", err.Error())}
+	}
+	if len(args) == 0 {
+		return cliOutcome{env: usageEnv("usage", "subcommand required: init | install-skill | hosts | exec | get | put | policy | doctor")}
+	}
+	cfg.Runner = rt.runner
+	return runInvocation(cfg, args[0], args[1:], rt)
+}
+
+// executeCLI 先解析子命令及后置旗标，再按需加载 policy 并分派执行。
 func executeCLI(cfg *app.Config, sub string, rest []string, stdin io.Reader, stdinIsCharDev bool) response.Envelope {
 	return executeCLIWithIO(cfg, sub, rest, stdin, stdinIsCharDev, os.Stderr, setup.DefaultEnv())
 }
 
 // executeCLIWithIO 允许测试注入 stderr 缓冲与隔离路径环境，避免污染真实 $HOME。
 func executeCLIWithIO(cfg *app.Config, sub string, rest []string, stdin io.Reader, stdinIsCharDev bool, errOut io.Writer, env setup.Env) response.Envelope {
-	// init / install-skill 不强制预加载 policy.toml，避免首次使用或坏配置阻断初始化与排障。
+	return runInvocation(cfg, sub, rest, cliRuntime{
+		stdin:          stdin,
+		stdinIsCharDev: stdinIsCharDev,
+		errOut:         errOut,
+		setupEnv:       env,
+		runner:         cfg.Runner,
+	}).env
+}
+
+// runInvocation 执行已切分子命令后的单阶段解析、按需策略加载、分派与可选审计落盘。
+func runInvocation(cfg *app.Config, sub string, rest []string, rt cliRuntime) cliOutcome {
+	inv, err := parseInvocation(cfg, sub, rest)
+	if err != nil {
+		return cliOutcome{env: usageEnv(sub, err.Error())}
+	}
+	if inv.isHelp {
+		return cliOutcome{helpText: helpText()}
+	}
+	if inv.needsPolicy {
+		if err := cfg.LoadPolicy(); err != nil {
+			return cliOutcome{env: response.Fail(inv.sub, response.CodeUsage, "policy: "+err.Error(), response.MetaOptions{}, nil)}
+		}
+	}
+	start := time.Now()
+	env, auditCmd := inv.run(cfg, rt)
+	if inv.needsPolicy && cfg.Policy != nil {
+		writeAuditIfEnabled(cfg.Policy.AuditLog, env, auditCmd, time.Since(start), rt.errOut)
+	}
+	return cliOutcome{env: env}
+}
+
+// writeAuditIfEnabled 在 policy.audit_log 非空时追加脱敏 JSONL 审计记录；
+// 写入失败仅向 stderr 输出告警，绝不破坏 stdout 的单 JSON 合同。
+func writeAuditIfEnabled(rawPath string, env response.Envelope, rawCmd string, dur time.Duration, errOut io.Writer) {
+	auditPath := audit.ExpandPath(rawPath)
+	if auditPath == "" {
+		return
+	}
+	rec := audit.RecordFromEnvelope(env, rawCmd, dur)
+	if err := audit.Append(auditPath, rec, audit.DefaultMaxSize, audit.DefaultKeep); err != nil {
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		fmt.Fprintf(errOut, "warning: audit log write failed: %v\n", err)
+	}
+}
+
+// parseInvocation 将单个子命令及其参数解析为类型化 cliInvocation，
+// 消除双 switch 与跨阶段可变局部变量，确保后置 `--policy` 在 LoadPolicy 之前生效。
+func parseInvocation(cfg *app.Config, sub string, rest []string) (cliInvocation, error) {
 	switch sub {
+	case "help", "-h", "--help":
+		return cliInvocation{sub: "help", isHelp: true}, nil
+	case "version", "--version", "-V":
+		return cliInvocation{
+			sub: "version",
+			run: func(*app.Config, cliRuntime) (response.Envelope, string) { return versionEnv(), "" },
+		}, nil
 	case "install-skill":
 		opt, err := parseInstallSkill(rest)
 		if err != nil {
-			return usageEnv("install-skill", err.Error())
+			return cliInvocation{}, err
 		}
-		opt.Env = env
-		opt.Interactive = stdinIsCharDev && !opt.Yes && !opt.DryRun && !opt.ListOnly
-		opt.In = stdin
-		opt.ErrOut = errOut
-		return setup.RunInstallSkill(opt)
+		return cliInvocation{
+			sub: "install-skill",
+			run: func(_ *app.Config, rt cliRuntime) (response.Envelope, string) {
+				opt.Env = rt.setupEnv
+				opt.Interactive = rt.stdinIsCharDev && !opt.Yes && !opt.DryRun && !opt.ListOnly
+				opt.In = rt.stdin
+				opt.ErrOut = rt.errOut
+				return setup.RunInstallSkill(opt), ""
+			},
+		}, nil
 	case "init":
 		opt, err := parseInit(cfg, rest)
 		if err != nil {
-			return usageEnv("init", err.Error())
+			return cliInvocation{}, err
 		}
-		opt.Env = env
-		opt.Interactive = stdinIsCharDev && !opt.Yes && !opt.DryRun
-		opt.In = stdin
-		opt.ErrOut = errOut
-		return setup.RunInit(cfg, opt)
-	}
-
-	var (
-		execArg    execSpec
-		getHost    string
-		getRemote  string
-		getLocal   string
-		putHost    string
-		putLocal   string
-		putRemote  string
-		doctorHost string
-		err        error
-	)
-
-	switch sub {
-	case "hosts", "policy":
-		var pos []string
-		pos, err = parseSubFlags(cfg, rest)
-		if err == nil && len(pos) > 0 {
-			err = fmt.Errorf("unexpected arguments for %s: %s", sub, strings.Join(pos, " "))
-		}
-	case "exec":
-		execArg, err = parseExec(cfg, rest)
-	case "get":
-		getHost, getRemote, getLocal, err = parseGet(cfg, rest)
-	case "put":
-		putHost, putLocal, putRemote, err = parsePut(cfg, rest)
-	case "doctor":
-		doctorHost, err = parseDoctor(cfg, rest)
-	default:
-		return usageEnv(sub, "unknown subcommand: "+sub)
-	}
-	if err != nil {
-		return usageEnv(sub, err.Error())
-	}
-
-	if err := cfg.LoadPolicy(); err != nil {
-		return response.Fail(sub, response.CodeUsage, "policy: "+err.Error(), response.MetaOptions{}, nil)
-	}
-
-	switch sub {
+		return cliInvocation{
+			sub: "init",
+			run: func(c *app.Config, rt cliRuntime) (response.Envelope, string) {
+				opt.Env = rt.setupEnv
+				opt.Interactive = rt.stdinIsCharDev && !opt.Yes && !opt.DryRun
+				opt.In = rt.stdin
+				opt.ErrOut = rt.errOut
+				return setup.RunInit(c, opt), ""
+			},
+		}, nil
 	case "hosts":
-		return app.Hosts(cfg)
-	case "exec":
-		if execArg.useStdin {
-			cmd, err := readCommandFromStdin(stdin, stdinIsCharDev, cfg.Policy.MaxCommandChars)
-			if err != nil {
-				return usageEnv("exec", err.Error())
-			}
-			return app.ExecCommand(cfg, execArg.host, cmd)
+		if err := parseNoPositionalArgs(cfg, sub, rest); err != nil {
+			return cliInvocation{}, err
 		}
-		return app.Exec(cfg, execArg.host, execArg.cmdParts)
-	case "get":
-		return app.Get(cfg, getHost, getRemote, getLocal)
-	case "put":
-		return app.Put(cfg, putHost, putLocal, putRemote)
+		return cliInvocation{
+			sub:         "hosts",
+			needsPolicy: true,
+			run:         func(c *app.Config, _ cliRuntime) (response.Envelope, string) { return app.Hosts(c), "hosts" },
+		}, nil
 	case "policy":
-		return app.ShowPolicy(cfg)
+		if err := parseNoPositionalArgs(cfg, sub, rest); err != nil {
+			return cliInvocation{}, err
+		}
+		return cliInvocation{
+			sub:         "policy",
+			needsPolicy: true,
+			run:         func(c *app.Config, _ cliRuntime) (response.Envelope, string) { return app.ShowPolicy(c), "policy" },
+		}, nil
+	case "exec":
+		spec, err := parseExec(cfg, rest)
+		if err != nil {
+			return cliInvocation{}, err
+		}
+		return cliInvocation{
+			sub:         "exec",
+			needsPolicy: true,
+			run: func(c *app.Config, rt cliRuntime) (response.Envelope, string) {
+				if spec.useStdin {
+					cmd, err := readCommandFromStdin(rt.stdin, rt.stdinIsCharDev, c.Policy.MaxCommandChars)
+					if err != nil {
+						return usageEnv("exec", err.Error()), "exec --stdin"
+					}
+					return app.ExecCommand(c, spec.host, cmd), cmd
+				}
+				return app.Exec(c, spec.host, spec.cmdParts), strings.Join(spec.cmdParts, " ")
+			},
+		}, nil
+	case "get":
+		host, remote, local, err := parseGet(cfg, rest)
+		if err != nil {
+			return cliInvocation{}, err
+		}
+		auditCmd := "get " + remote
+		if local != "" {
+			auditCmd += " " + local
+		}
+		return cliInvocation{
+			sub:         "get",
+			needsPolicy: true,
+			run:         func(c *app.Config, _ cliRuntime) (response.Envelope, string) { return app.Get(c, host, remote, local), auditCmd },
+		}, nil
+	case "put":
+		host, local, remote, err := parsePut(cfg, rest)
+		if err != nil {
+			return cliInvocation{}, err
+		}
+		auditCmd := "put " + local + " " + remote
+		return cliInvocation{
+			sub:         "put",
+			needsPolicy: true,
+			run:         func(c *app.Config, _ cliRuntime) (response.Envelope, string) { return app.Put(c, host, local, remote), auditCmd },
+		}, nil
 	case "doctor":
-		return app.Doctor(cfg, doctorHost)
+		host, err := parseDoctor(cfg, rest)
+		if err != nil {
+			return cliInvocation{}, err
+		}
+		return cliInvocation{
+			sub:         "doctor",
+			needsPolicy: true,
+			run:         func(c *app.Config, _ cliRuntime) (response.Envelope, string) { return app.Doctor(c, host), "doctor " + host },
+		}, nil
 	default:
-		return usageEnv(sub, "unknown subcommand: "+sub)
+		return cliInvocation{}, fmt.Errorf("unknown subcommand: %s", sub)
 	}
+}
+
+func parseNoPositionalArgs(cfg *app.Config, sub string, rest []string) error {
+	pos, err := parseSubFlags(cfg, rest)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("unexpected arguments for %s: %s", sub, strings.Join(pos, " "))
+	}
+	return nil
 }
 
 func isCharDevice(f *os.File) bool {
@@ -188,16 +308,6 @@ func isMetaSub(sub string) bool {
 	}
 }
 
-func writeMeta(sub string) {
-	switch sub {
-	case "help", "-h", "--help":
-		fmt.Fprint(os.Stderr, helpText())
-		os.Exit(0)
-	default:
-		response.WriteAndExit(versionEnv())
-	}
-}
-
 // versionEnv 构造 version 子命令的 JSON 信封（action=version，result 含 CLI 版本）。
 func versionEnv() response.Envelope {
 	return response.OK("version", response.MetaOptions{}, map[string]string{"version": version.Version})
@@ -205,10 +315,6 @@ func versionEnv() response.Envelope {
 
 func usageEnv(action, msg string) response.Envelope {
 	return response.Fail(action, response.CodeUsage, msg, response.MetaOptions{}, nil)
-}
-
-func writeUsage(msg string) {
-	response.WriteAndExit(usageEnv("usage", msg))
 }
 
 func helpText() string {
@@ -248,69 +354,57 @@ Init / install-skill flags:
 `
 }
 
-// consumeGlobalFlag 尝试解析 argv[i] 处的全局旗标（支持 --k v 与 --k=v）。
-// 返回值 next 为消费后的下一索引，matched 表示是否命中已知全局旗标。
-func consumeGlobalFlag(cfg *app.Config, argv []string, i int) (next int, matched bool, err error) {
-	a := argv[i]
-	takeValue := func(name string) (string, int, error) {
-		if i+1 >= len(argv) || argv[i+1] == "--" {
-			return "", i, fmt.Errorf("missing value for %s", name)
-		}
-		return argv[i+1], i + 2, nil
-	}
+// globalFlagSpec 是带值全局旗标的单一事实源：同时驱动参数消费与 `--` 后首参误放检测。
+type globalFlagSpec struct {
+	name  string
+	apply func(cfg *app.Config, val string) error
+}
 
-	switch {
-	case a == "--config":
-		v, n, err := takeValue("--config")
+var globalFlagSpecs = []globalFlagSpec{
+	{name: "--config", apply: func(cfg *app.Config, val string) error { cfg.SSHConfig = val; return nil }},
+	{name: "--policy", apply: func(cfg *app.Config, val string) error { cfg.PolicyPath = val; return nil }},
+	{name: "--timeout", apply: func(cfg *app.Config, val string) error {
+		d, err := parsePositiveDuration(val)
 		if err != nil {
-			return 0, true, err
-		}
-		cfg.SSHConfig = v
-		return n, true, nil
-	case strings.HasPrefix(a, "--config="):
-		cfg.SSHConfig = strings.TrimPrefix(a, "--config=")
-		return i + 1, true, nil
-	case a == "--policy":
-		v, n, err := takeValue("--policy")
-		if err != nil {
-			return 0, true, err
-		}
-		cfg.PolicyPath = v
-		return n, true, nil
-	case strings.HasPrefix(a, "--policy="):
-		cfg.PolicyPath = strings.TrimPrefix(a, "--policy=")
-		return i + 1, true, nil
-	case a == "--timeout":
-		v, n, err := takeValue("--timeout")
-		if err != nil {
-			return 0, true, err
-		}
-		d, err := parsePositiveDuration(v)
-		if err != nil {
-			return 0, true, err
+			return err
 		}
 		cfg.Timeout = d
-		return n, true, nil
-	case strings.HasPrefix(a, "--timeout="):
-		d, err := parsePositiveDuration(strings.TrimPrefix(a, "--timeout="))
-		if err != nil {
-			return 0, true, err
+		return nil
+	}},
+	{name: "--workdir", apply: func(cfg *app.Config, val string) error { cfg.Workdir = val; return nil }},
+}
+
+// consumeValueFlag 解析 `--name value` 与 `--name=value` 两种带值旗标形式，供全局与子命令解析器复用。
+func consumeValueFlag(args []string, i int, name string, stopAtSep bool) (val string, next int, matched bool, err error) {
+	a := args[i]
+	if a == name {
+		if i+1 >= len(args) || (stopAtSep && args[i+1] == "--") {
+			return "", i, true, fmt.Errorf("missing value for %s", name)
 		}
-		cfg.Timeout = d
-		return i + 1, true, nil
-	case a == "--workdir":
-		v, n, err := takeValue("--workdir")
-		if err != nil {
-			return 0, true, err
-		}
-		cfg.Workdir = v
-		return n, true, nil
-	case strings.HasPrefix(a, "--workdir="):
-		cfg.Workdir = strings.TrimPrefix(a, "--workdir=")
-		return i + 1, true, nil
-	default:
-		return i, false, nil
+		return args[i+1], i + 2, true, nil
 	}
+	if strings.HasPrefix(a, name+"=") {
+		return strings.TrimPrefix(a, name+"="), i + 1, true, nil
+	}
+	return "", i, false, nil
+}
+
+// consumeGlobalFlag 尝试解析 argv[i] 处的全局旗标（支持 --k v 与 --k=v）。
+func consumeGlobalFlag(cfg *app.Config, argv []string, i int) (next int, matched bool, err error) {
+	for _, spec := range globalFlagSpecs {
+		val, n, ok, err := consumeValueFlag(argv, i, spec.name, true)
+		if !ok {
+			continue
+		}
+		if err != nil {
+			return 0, true, err
+		}
+		if err := spec.apply(cfg, val); err != nil {
+			return 0, true, err
+		}
+		return n, true, nil
+	}
+	return i, false, nil
 }
 
 func parsePositiveDuration(raw string) (time.Duration, error) {
@@ -380,14 +474,14 @@ func parseSubFlags(cfg *app.Config, args []string) ([]string, error) {
 	return pos, nil
 }
 
-// execFlagNames 是仅用于 `--` 之后首参误放检测的 CLI 旗标名。
-var execFlagNames = []string{"--config", "--policy", "--timeout", "--workdir", "--stdin"}
-
-// matchExecFlag 报告 a 是否为本 CLI 在 exec 上认识的旗标名。
+// matchExecFlag 从 globalFlagSpecs 与 `--stdin` 派生，报告 a 是否为本 CLI 在 exec 上认识的旗标名。
 func matchExecFlag(a string) string {
-	for _, name := range execFlagNames {
-		if a == name || (name != "--stdin" && strings.HasPrefix(a, name+"=")) {
-			return name
+	if a == "--stdin" {
+		return "--stdin"
+	}
+	for _, spec := range globalFlagSpecs {
+		if a == spec.name || strings.HasPrefix(a, spec.name+"=") {
+			return spec.name
 		}
 	}
 	return ""
@@ -412,45 +506,18 @@ func detectMisplacedFlagAfterSep(rest []string) error {
 		name, name)
 }
 
-// parseExec 解析 exec 子命令：支持在 host 前后（-- 之前）放置全局旗标与 --stdin，
+// parseExec 以单循环解析 exec 子命令：支持在 host 前后（-- 之前）放置全局旗标与 --stdin，
 // 并将 -- 之后（或首个非旗标命令词之后）的参数原样保留给远端 shell。
 func parseExec(cfg *app.Config, args []string) (execSpec, error) {
 	var spec execSpec
 	i := 0
-	// 1) host 之前允许出现全局旗标或 --stdin（如 `exec --workdir /tmp h -- pwd`）
-	for i < len(args) {
-		a := args[i]
-		if a == "--" {
-			break
-		}
-		if a == "--stdin" {
-			spec.useStdin = true
-			i++
-			continue
-		}
-		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
-			return spec, err
-		} else if ok {
-			i = next
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
-			return spec, fmt.Errorf("unknown flag for exec: %s", a)
-		}
-		spec.host = a
-		i++
-		break
-	}
-	if spec.host == "" {
-		return spec, fmt.Errorf("usage: exec [flags] <host> [flags] (--stdin | -- <command...>)")
-	}
-
-	// 2) host 之后、--（或首个命令词）之前同样允许出现全局旗标或 --stdin
-	//    （如 `exec prod-api --workdir /var/log/nginx -- tail -n 50 error.log`）
 	sawSep := false
 	for i < len(args) {
 		a := args[i]
 		if a == "--" {
+			if spec.host == "" {
+				break
+			}
 			sawSep = true
 			i++
 			break
@@ -467,9 +534,20 @@ func parseExec(cfg *app.Config, args []string) (execSpec, error) {
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
+			if spec.host == "" {
+				return spec, fmt.Errorf("unknown flag for exec: %s", a)
+			}
 			return spec, fmt.Errorf("unknown flag for exec: %s (use -- before remote commands starting with -)", a)
 		}
+		if spec.host == "" {
+			spec.host = a
+			i++
+			continue
+		}
 		break
+	}
+	if spec.host == "" {
+		return spec, fmt.Errorf("usage: exec [flags] <host> [flags] (--stdin | -- <command...>)")
 	}
 
 	rest := args[i:]
@@ -482,7 +560,6 @@ func parseExec(cfg *app.Config, args []string) (execSpec, error) {
 	if len(rest) == 0 {
 		return spec, fmt.Errorf("command is required (pass -- <command...> or --stdin)")
 	}
-	// 3) 若在 `--` 之后首参仍误放本 CLI 旗标，提前返回 usage 错误。
 	if sawSep {
 		if err := detectMisplacedFlagAfterSep(rest); err != nil {
 			return spec, err
@@ -529,135 +606,108 @@ func parseDoctor(cfg *app.Config, args []string) (host string, err error) {
 	return pos[0], nil
 }
 
+// consumeSetupCommonFlag 解析 init 与 install-skill 共用的旗标（--dry-run / --yes / -y / --target / --dir）。
+func consumeSetupCommonFlag(args []string, i int, dryRun, yes *bool, targets, customDirs *[]string) (next int, matched bool, err error) {
+	switch args[i] {
+	case "--dry-run":
+		*dryRun = true
+		return i + 1, true, nil
+	case "--yes", "-y":
+		*yes = true
+		return i + 1, true, nil
+	}
+	if val, n, ok, err := consumeValueFlag(args, i, "--target", false); ok {
+		if err != nil {
+			return 0, true, err
+		}
+		*targets = append(*targets, val)
+		return n, true, nil
+	}
+	if val, n, ok, err := consumeValueFlag(args, i, "--dir", false); ok {
+		if err != nil {
+			return 0, true, err
+		}
+		*customDirs = append(*customDirs, val)
+		return n, true, nil
+	}
+	return i, false, nil
+}
+
 func parseInstallSkill(args []string) (setup.InstallSkillOptions, error) {
 	var opt setup.InstallSkillOptions
-	takeVal := func(name string, i int) (string, int, error) {
-		if i+1 >= len(args) {
-			return "", i, fmt.Errorf("missing value for %s", name)
-		}
-		return args[i+1], i + 2, nil
-	}
 	for i := 0; i < len(args); {
-		a := args[i]
-		switch {
-		case a == "--list":
+		if args[i] == "--list" {
 			opt.ListOnly = true
 			i++
-		case a == "--dry-run":
-			opt.DryRun = true
-			i++
-		case a == "--yes" || a == "-y":
-			opt.Yes = true
-			i++
-		case a == "--target":
-			v, next, err := takeVal("--target", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.Targets = append(opt.Targets, v)
-			i = next
-		case strings.HasPrefix(a, "--target="):
-			opt.Targets = append(opt.Targets, strings.TrimPrefix(a, "--target="))
-			i++
-		case a == "--dir":
-			v, next, err := takeVal("--dir", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.CustomDirs = append(opt.CustomDirs, v)
-			i = next
-		case strings.HasPrefix(a, "--dir="):
-			opt.CustomDirs = append(opt.CustomDirs, strings.TrimPrefix(a, "--dir="))
-			i++
-		case strings.HasPrefix(a, "-"):
-			return opt, fmt.Errorf("unknown flag for install-skill: %s", a)
-		default:
-			return opt, fmt.Errorf("unexpected argument for install-skill: %s", a)
+			continue
 		}
+		if next, ok, err := consumeSetupCommonFlag(args, i, &opt.DryRun, &opt.Yes, &opt.Targets, &opt.CustomDirs); err != nil {
+			return opt, err
+		} else if ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			return opt, fmt.Errorf("unknown flag for install-skill: %s", args[i])
+		}
+		return opt, fmt.Errorf("unexpected argument for install-skill: %s", args[i])
 	}
 	return opt, nil
 }
 
 func parseInit(cfg *app.Config, args []string) (setup.InitOptions, error) {
 	var opt setup.InitOptions
-	takeVal := func(name string, i int) (string, int, error) {
-		if i+1 >= len(args) {
-			return "", i, fmt.Errorf("missing value for %s", name)
-		}
-		return args[i+1], i + 2, nil
-	}
 	for i := 0; i < len(args); {
-		a := args[i]
 		if next, ok, err := consumeGlobalFlag(cfg, args, i); err != nil {
 			return opt, err
 		} else if ok {
 			i = next
 			continue
 		}
-		switch {
-		case a == "--dry-run":
-			opt.DryRun = true
-			i++
-		case a == "--yes" || a == "-y":
-			opt.Yes = true
-			i++
-		case a == "--force":
+		if next, ok, err := consumeSetupCommonFlag(args, i, &opt.DryRun, &opt.Yes, &opt.Targets, &opt.CustomDirs); err != nil {
+			return opt, err
+		} else if ok {
+			i = next
+			continue
+		}
+		switch args[i] {
+		case "--force":
 			opt.Force = true
 			i++
-		case a == "--skip-skill":
+			continue
+		case "--skip-skill":
 			opt.SkipSkill = true
 			i++
-		case a == "--skip-policy":
+			continue
+		case "--skip-policy":
 			opt.SkipPolicy = true
 			i++
-		case a == "--skip-doctor":
+			continue
+		case "--skip-doctor":
 			opt.SkipDoctor = true
 			i++
-		case a == "--target":
-			v, next, err := takeVal("--target", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.Targets = append(opt.Targets, v)
-			i = next
-		case strings.HasPrefix(a, "--target="):
-			opt.Targets = append(opt.Targets, strings.TrimPrefix(a, "--target="))
-			i++
-		case a == "--dir":
-			v, next, err := takeVal("--dir", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.CustomDirs = append(opt.CustomDirs, v)
-			i = next
-		case strings.HasPrefix(a, "--dir="):
-			opt.CustomDirs = append(opt.CustomDirs, strings.TrimPrefix(a, "--dir="))
-			i++
-		case a == "--policy-mode":
-			v, next, err := takeVal("--policy-mode", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.PolicyMode = v
-			i = next
-		case strings.HasPrefix(a, "--policy-mode="):
-			opt.PolicyMode = strings.TrimPrefix(a, "--policy-mode=")
-			i++
-		case a == "--doctor":
-			v, next, err := takeVal("--doctor", i)
-			if err != nil {
-				return opt, err
-			}
-			opt.DoctorHost = v
-			i = next
-		case strings.HasPrefix(a, "--doctor="):
-			opt.DoctorHost = strings.TrimPrefix(a, "--doctor=")
-			i++
-		case strings.HasPrefix(a, "-"):
-			return opt, fmt.Errorf("unknown flag for init: %s", a)
-		default:
-			return opt, fmt.Errorf("unexpected argument for init: %s", a)
+			continue
 		}
+		if val, next, ok, err := consumeValueFlag(args, i, "--policy-mode", false); ok {
+			if err != nil {
+				return opt, err
+			}
+			opt.PolicyMode = val
+			i = next
+			continue
+		}
+		if val, next, ok, err := consumeValueFlag(args, i, "--doctor", false); ok {
+			if err != nil {
+				return opt, err
+			}
+			opt.DoctorHost = val
+			i = next
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			return opt, fmt.Errorf("unknown flag for init: %s", args[i])
+		}
+		return opt, fmt.Errorf("unexpected argument for init: %s", args[i])
 	}
 	return opt, nil
 }

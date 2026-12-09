@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/CodingOX/ssh-remote/internal/response"
 )
 
 // ── Redact 脱敏用例 ──────────────────────────────────────────────────────────
@@ -241,5 +244,50 @@ func TestAppendTightensExistingPerms(t *testing.T) {
 		if fi.Mode().Perm() != 0o600 {
 			t.Errorf("file perm = %o, want 600", fi.Mode().Perm())
 		}
+	}
+}
+
+func TestRecordFromEnvelopeDerivesFieldsAndRedacts(t *testing.T) {
+	okEnv := response.OK("exec", response.MetaOptions{
+		Host:      "prod-api",
+		Timeout:   10 * time.Second,
+		Truncated: true,
+	}, map[string]any{"exit_code": 0})
+	rec := RecordFromEnvelope(okEnv, "curl https://api.example.com?token=secret123", 42*time.Millisecond)
+	if rec.Action != "exec" || rec.Host != "prod-api" || rec.ExitCode != 0 || !rec.Truncated || rec.Err != "" || rec.DurMs != 42 {
+		t.Fatalf("unexpected ok record: %+v", rec)
+	}
+	if strings.Contains(rec.Cmd, "secret123") || !strings.Contains(rec.Cmd, "token=***") {
+		t.Fatalf("cmd must be redacted: %q", rec.Cmd)
+	}
+	if rec.TS == "" {
+		t.Fatal("TS must be populated")
+	}
+
+	failEnv := response.Fail("exec", response.CodePolicyDenied, "denied by denylist", response.MetaOptions{
+		Host: "prod-api",
+	}, nil)
+	failRec := RecordFromEnvelope(failEnv, "rm -rf /", 5*time.Millisecond)
+	if failRec.ExitCode != response.ExitPolicy || failRec.Err != "denied by denylist" {
+		t.Fatalf("unexpected fail record: %+v", failRec)
+	}
+}
+
+func TestExpandPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	if got := ExpandPath("   "); got != "" {
+		t.Fatalf("blank path = %q want empty", got)
+	}
+	got := ExpandPath("~/logs/audit.jsonl")
+	want := filepath.Join(home, "logs", "audit.jsonl")
+	if got != want {
+		t.Fatalf("ExpandPath(~/logs/audit.jsonl) = %q want %q", got, want)
+	}
+	abs := filepath.Join(home, "abs.jsonl")
+	if got := ExpandPath(abs); got != abs {
+		t.Fatalf("ExpandPath(%q) = %q", abs, got)
 	}
 }

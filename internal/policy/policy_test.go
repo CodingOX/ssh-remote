@@ -698,3 +698,32 @@ command_allowlist = []
 		t.Fatalf("unspecified defaults lost: timeout=%d maxChars=%d", p.CommandTimeoutMs, p.MaxCommandChars)
 	}
 }
+
+func TestLoadAuditLogKeyAndSnapshot(t *testing.T) {
+	if def := Default(); def.AuditLog != "" {
+		t.Fatalf("default AuditLog=%q want empty (disabled)", def.AuditLog)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.toml")
+	if err := os.WriteFile(path, []byte("audit_log = \"~/.local/state/ssh-remote/audit.jsonl\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load audit_log: %v", err)
+	}
+	if p.AuditLog != "~/.local/state/ssh-remote/audit.jsonl" {
+		t.Fatalf("AuditLog=%q", p.AuditLog)
+	}
+	raw, err := json.Marshal(p.Snapshot(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["audit_log"] != "~/.local/state/ssh-remote/audit.jsonl" {
+		t.Fatalf("snapshot audit_log=%v", m["audit_log"])
+	}
+}

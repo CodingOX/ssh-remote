@@ -27,6 +27,7 @@ type Policy struct {
 	WriteAllowlist   []string `toml:"write_allowlist"`
 	ReadDenylist     []string `toml:"read_denylist"`
 	LocalDenylist    []string `toml:"local_denylist"`
+	AuditLog         string   `toml:"audit_log"`
 
 	denyRes      []*regexp.Regexp // 编译缓存
 	allowlistRes []*regexp.Regexp // command_allowlist 编译缓存
@@ -45,6 +46,7 @@ type Snapshot struct {
 	WriteAllowlist   []string `json:"write_allowlist"`
 	ReadDenylist     []string `json:"read_denylist"`
 	LocalDenylist    []string `json:"local_denylist"`
+	AuditLog         string   `json:"audit_log"`
 }
 
 func nonNilSlice(s []string) []string {
@@ -68,6 +70,7 @@ func (p *Policy) Snapshot(policyPath string) Snapshot {
 		WriteAllowlist:   nonNilSlice(p.WriteAllowlist),
 		ReadDenylist:     nonNilSlice(p.ReadDenylist),
 		LocalDenylist:    nonNilSlice(p.LocalDenylist),
+		AuditLog:         p.AuditLog,
 	}
 }
 

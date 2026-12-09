@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/CodingOX/ssh-remote/internal/app"
+	"github.com/CodingOX/ssh-remote/internal/audit"
 	"github.com/CodingOX/ssh-remote/internal/response"
+	"github.com/CodingOX/ssh-remote/internal/runner"
 	"github.com/CodingOX/ssh-remote/internal/setup"
 	"github.com/CodingOX/ssh-remote/internal/version"
 )
@@ -533,4 +536,207 @@ func TestInstallSkillAndInitBypassBrokenPolicy(t *testing.T) {
 	if polSection["valid"] != false {
 		t.Fatalf("expected broken policy to be reported as valid=false, got %+v", polSection)
 	}
+}
+
+type cliFakeRunner struct {
+	sshExec func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error)
+}
+
+func (f *cliFakeRunner) SSHExec(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+	return f.sshExec(ctx, opt, host, command)
+}
+func (f *cliFakeRunner) SCPGet(ctx context.Context, opt runner.Options, host, remotePath, localPath string) (*runner.ExecResult, error) {
+	return &runner.ExecResult{ExitCode: 0}, nil
+}
+func (f *cliFakeRunner) SCPPut(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
+	return &runner.ExecResult{ExitCode: 0}, nil
+}
+func (f *cliFakeRunner) EnvStatus(opt runner.Options) runner.EnvStatus {
+	return runner.EnvStatus{SSHBinary: true, SCPBinary: true, MuxEnabled: true}
+}
+
+func TestRunCLIEndToEndArgvEntrypoint(t *testing.T) {
+	dir := t.TempDir()
+	badPolicy := filepath.Join(dir, "bad.toml")
+	if err := os.WriteFile(badPolicy, []byte("bogus_key = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseRT := cliRuntime{
+		errOut:   &bytes.Buffer{},
+		setupEnv: setup.Env{HomeDir: dir, WorkDir: dir, GOOS: "darwin"},
+	}
+
+	t.Run("help and version bypass broken policy via single runCLI entry", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"--policy", badPolicy, "help"},
+			{"--policy", badPolicy, "--help"},
+			{"-h"},
+		} {
+			out := runCLI(argv, baseRT)
+			if out.helpText == "" || !strings.Contains(out.helpText, "Usage:") {
+				t.Fatalf("argv=%v: expected helpText, got %+v", argv, out)
+			}
+		}
+		for _, argv := range [][]string{
+			{"--policy", badPolicy, "version"},
+			{"--policy", badPolicy, "--version"},
+			{"-V"},
+		} {
+			out := runCLI(argv, baseRT)
+			if out.helpText != "" || !out.env.OK || out.env.Action != "version" {
+				t.Fatalf("argv=%v: expected version envelope, got %+v", argv, out)
+			}
+		}
+	})
+
+	t.Run("missing subcommand or unknown global flag returns usage", func(t *testing.T) {
+		out := runCLI(nil, baseRT)
+		if out.env.OK || out.env.Error == nil || out.env.Error.Code != response.CodeUsage {
+			t.Fatalf("empty argv: want usage, got %+v", out.env)
+		}
+		out = runCLI([]string{"--no-such-flag", "hosts"}, baseRT)
+		if out.env.OK || out.env.Error == nil || out.env.Error.Code != response.CodeUsage {
+			t.Fatalf("unknown flag: want usage, got %+v", out.env)
+		}
+	})
+
+	t.Run("exec combines pre-flags, post-flags, and runner injection end-to-end", func(t *testing.T) {
+		var gotHost, gotCmd string
+		var gotTimeout time.Duration
+		rt := baseRT
+		rt.runner = &cliFakeRunner{
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				gotHost, gotCmd, gotTimeout = host, command, opt.Timeout
+				return &runner.ExecResult{ExitCode: 0, Stdout: "ok\n"}, nil
+			},
+		}
+		out := runCLI([]string{"--timeout", "10s", "exec", "prod-api", "--workdir", "/var/log", "--timeout", "25s", "--", "uptime"}, rt)
+		if !out.env.OK {
+			t.Fatalf("exec failed: %+v", out.env.Error)
+		}
+		if gotHost != "prod-api" || gotCmd != "cd -- '/var/log' && uptime" || gotTimeout != 25*time.Second {
+			t.Fatalf("unexpected exec dispatch: host=%q cmd=%q timeout=%v", gotHost, gotCmd, gotTimeout)
+		}
+	})
+
+	t.Run("broken policy blocks business subcommand with usage", func(t *testing.T) {
+		out := runCLI([]string{"hosts", "--policy", badPolicy}, baseRT)
+		if out.env.OK || out.env.Error == nil || out.env.Error.Code != response.CodeUsage {
+			t.Fatalf("want usage on broken policy, got %+v", out.env)
+		}
+	})
+}
+
+func TestRunCLIAuditLogWiring(t *testing.T) {
+	dir := t.TempDir()
+	auditPath := filepath.Join(dir, "logs", "audit.jsonl")
+	policyPath := filepath.Join(dir, "policy.toml")
+	// TOML 用单引号字面量路径，兼容 Windows 反斜杠路径不触发转义错误
+	if err := os.WriteFile(policyPath, []byte("audit_log = '"+auditPath+"'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	readAuditRecords := func(t *testing.T, path string) []audit.Record {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read audit log: %v", err)
+		}
+		var out []audit.Record
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec audit.Record
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("unmarshal audit line %q: %v", line, err)
+			}
+			out = append(out, rec)
+		}
+		return out
+	}
+
+	fake := &cliFakeRunner{
+		sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+			return &runner.ExecResult{ExitCode: 0, Stdout: "ok\n"}, nil
+		},
+	}
+
+	t.Run("records redacted exec, stdin exec, and policy_denied via unified exit seam", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		rt := cliRuntime{
+			errOut:   &errBuf,
+			setupEnv: setup.Env{HomeDir: dir, WorkDir: dir, GOOS: "darwin"},
+			runner:   fake,
+		}
+
+		// 1) 普通 exec（含敏感 token，应脱敏）
+		out1 := runCLI([]string{"exec", "prod-api", "--policy", policyPath, "--", "curl", "https://x.test?token=secret123"}, rt)
+		if !out1.env.OK {
+			t.Fatalf("exec failed: %+v", out1.env.Error)
+		}
+
+		// 2) exec --stdin（含敏感环境变量，应脱敏）
+		rtStdin := rt
+		rtStdin.stdin = strings.NewReader("TOKEN=topsecret uptime\n")
+		out2 := runCLI([]string{"exec", "prod-api", "--policy", policyPath, "--stdin"}, rtStdin)
+		if !out2.env.OK {
+			t.Fatalf("exec --stdin failed: %+v", out2.env.Error)
+		}
+
+		// 3) 策略拒绝也须落盘且 exit_code=2
+		out3 := runCLI([]string{"exec", "prod-api", "--policy", policyPath, "--", "rm", "-rf", "/"}, rt)
+		if out3.env.OK || out3.env.Error == nil || out3.env.Error.Code != response.CodePolicyDenied {
+			t.Fatalf("expected policy_denied, got %+v", out3.env)
+		}
+
+		// 4) version 不加载 policy，不应写审计
+		out4 := runCLI([]string{"--policy", policyPath, "version"}, rt)
+		if !out4.env.OK || out4.env.Action != "version" {
+			t.Fatalf("version failed: %+v", out4.env)
+		}
+
+		recs := readAuditRecords(t, auditPath)
+		if len(recs) != 3 {
+			t.Fatalf("want 3 audit records, got %d: %+v", len(recs), recs)
+		}
+		if recs[0].Action != "exec" || recs[0].Host != "prod-api" || recs[0].ExitCode != 0 ||
+			strings.Contains(recs[0].Cmd, "secret123") || !strings.Contains(recs[0].Cmd, "token=***") {
+			t.Fatalf("record 0 mismatch: %+v", recs[0])
+		}
+		if recs[1].Action != "exec" || strings.Contains(recs[1].Cmd, "topsecret") || !strings.Contains(recs[1].Cmd, `TOKEN="***"`) {
+			t.Fatalf("record 1 mismatch: %+v", recs[1])
+		}
+		if recs[2].ExitCode != response.ExitPolicy || recs[2].Err == "" {
+			t.Fatalf("record 2 mismatch: %+v", recs[2])
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("unexpected stderr warnings: %q", errBuf.String())
+		}
+	})
+
+	t.Run("unwritable audit_log warns to stderr without breaking stdout envelope", func(t *testing.T) {
+		blocker := filepath.Join(dir, "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		badAuditPolicy := filepath.Join(dir, "bad-audit.toml")
+		badAuditPath := filepath.Join(blocker, "audit.jsonl")
+		if err := os.WriteFile(badAuditPolicy, []byte("audit_log = '"+badAuditPath+"'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var errBuf bytes.Buffer
+		rt := cliRuntime{
+			errOut:   &errBuf,
+			setupEnv: setup.Env{HomeDir: dir, WorkDir: dir, GOOS: "darwin"},
+			runner:   fake,
+		}
+		out := runCLI([]string{"exec", "prod-api", "--policy", badAuditPolicy, "--", "uptime"}, rt)
+		if !out.env.OK {
+			t.Fatalf("audit write failure must not break CLI envelope, got %+v", out.env.Error)
+		}
+		if !strings.Contains(errBuf.String(), "audit") {
+			t.Fatalf("expected non-fatal audit warning on stderr, got %q", errBuf.String())
+		}
+	})
 }
