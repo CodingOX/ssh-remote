@@ -2,6 +2,8 @@
 package policy
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -30,13 +32,52 @@ type Policy struct {
 	allowlistRes []*regexp.Regexp // command_allowlist 编译缓存
 }
 
+// Snapshot 为 `ssh-remote policy` 子命令导出的冻结 JSON 快照结构（空切片序列化为 []）。
+type Snapshot struct {
+	PolicyPath       string   `json:"policy_path"`
+	CommandTimeoutMs int64    `json:"command_timeout_ms"`
+	MaxOutputBytes   int      `json:"max_output_bytes"`
+	MaxFileBytes     int64    `json:"max_file_bytes"`
+	MaxCommandChars  int      `json:"max_command_chars"`
+	ReadOnly         bool     `json:"read_only"`
+	CommandDenylist  []string `json:"command_denylist"`
+	CommandAllowlist []string `json:"command_allowlist"`
+	WriteAllowlist   []string `json:"write_allowlist"`
+	ReadDenylist     []string `json:"read_denylist"`
+	LocalDenylist    []string `json:"local_denylist"`
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return append([]string(nil), s...)
+}
+
+// Snapshot 返回当前策略的冻结 JSON 快照视图（避免上层手工枚举字段）。
+func (p *Policy) Snapshot(policyPath string) Snapshot {
+	return Snapshot{
+		PolicyPath:       policyPath,
+		CommandTimeoutMs: p.CommandTimeoutMs,
+		MaxOutputBytes:   p.MaxOutputBytes,
+		MaxFileBytes:     p.MaxFileBytes,
+		MaxCommandChars:  p.MaxCommandChars,
+		ReadOnly:         p.ReadOnly,
+		CommandDenylist:  nonNilSlice(p.CommandDenylist),
+		CommandAllowlist: nonNilSlice(p.CommandAllowlist),
+		WriteAllowlist:   nonNilSlice(p.WriteAllowlist),
+		ReadDenylist:     nonNilSlice(p.ReadDenylist),
+		LocalDenylist:    nonNilSlice(p.LocalDenylist),
+	}
+}
+
 // Default 返回内置安全默认（无 policy 文件时可用）。
 func Default() *Policy {
 	p := &Policy{
 		CommandTimeoutMs: 60_000,
 		MaxOutputBytes:   1_048_576,
 		MaxFileBytes:     5_242_880,
-		MaxCommandChars:  defaultMaxCommandChars(),
+		MaxCommandChars:  DefaultMaxCommandChars,
 		CommandDenylist:  defaultDenylist(),
 		WriteAllowlist:   []string{"/tmp/", "~/agent-drop/"},
 		ReadDenylist:     defaultReadDenylist(),
@@ -46,8 +87,9 @@ func Default() *Policy {
 	return p
 }
 
-// Load 加载默认并与文件合并；文件不存在则纯默认。
-// 未知键会导致 TOML 解码失败（Strict 元数据检查）。
+// Load 加载默认并与文件覆写合并；文件不存在则纯默认。
+// 通过 go-toml/v2 DisallowUnknownFields 严格拒绝未知键，避免拼写导致策略静默失效；
+// 列表键采用覆盖式替换（例如 `read_denylist = []` 会清空对应默认列表）。
 func Load(filePath string) (*Policy, error) {
 	p := Default()
 	if filePath == "" {
@@ -60,64 +102,14 @@ func Load(filePath string) (*Policy, error) {
 		}
 		return nil, err
 	}
-	// 严格：拒绝未知键，避免拼写导致策略静默失效
-	var raw map[string]any
-	if err := toml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("parse policy: %w", err)
-	}
-	allowed := map[string]struct{}{
-		"command_timeout_ms": {},
-		"max_output_bytes":   {},
-		"max_file_bytes":     {},
-		"max_command_chars":  {},
-		"read_only":          {},
-		"command_allowlist":  {},
-		"command_denylist":   {},
-		"write_allowlist":    {},
-		"read_denylist":      {},
-		"local_denylist":     {},
-	}
-	for k := range raw {
-		if _, ok := allowed[k]; !ok {
-			return nil, fmt.Errorf("unknown policy key: %s", k)
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(p); err != nil {
+		var strictErr *toml.StrictMissingError
+		if errors.As(err, &strictErr) {
+			return nil, fmt.Errorf("unknown policy key: %s", strictErr.Error())
 		}
-	}
-	// 覆盖已知字段
-	var file Policy
-	if err := toml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("parse policy: %w", err)
-	}
-	if _, ok := raw["command_timeout_ms"]; ok {
-		p.CommandTimeoutMs = file.CommandTimeoutMs
-	}
-	if _, ok := raw["max_output_bytes"]; ok {
-		p.MaxOutputBytes = file.MaxOutputBytes
-	}
-	if _, ok := raw["max_file_bytes"]; ok {
-		p.MaxFileBytes = file.MaxFileBytes
-	}
-	if _, ok := raw["max_command_chars"]; ok {
-		p.MaxCommandChars = file.MaxCommandChars
-	}
-	if _, ok := raw["read_only"]; ok {
-		p.ReadOnly = file.ReadOnly
-	}
-	if _, ok := raw["command_allowlist"]; ok {
-		// 覆盖式：文件提供的列表整表替换默认（空表表示不启用白名单）
-		p.CommandAllowlist = file.CommandAllowlist
-	}
-	if _, ok := raw["command_denylist"]; ok {
-		// 文件提供的列表与默认合并：文件替换整表（覆盖式）
-		p.CommandDenylist = file.CommandDenylist
-	}
-	if _, ok := raw["write_allowlist"]; ok {
-		p.WriteAllowlist = file.WriteAllowlist
-	}
-	if _, ok := raw["read_denylist"]; ok {
-		p.ReadDenylist = file.ReadDenylist
-	}
-	if _, ok := raw["local_denylist"]; ok {
-		p.LocalDenylist = file.LocalDenylist
 	}
 	if err := p.compile(); err != nil {
 		return nil, err
@@ -145,11 +137,11 @@ func (p *Policy) compile() error {
 	return nil
 }
 
-// CheckCommandLength 校验命令串长度是否超过 max_command_chars。
-func (p *Policy) CheckCommandLength(cmds ...string) error {
+// checkCommandLength 校验命令串长度是否超过 max_command_chars。
+func (p *Policy) checkCommandLength(cmds ...string) error {
 	limit := p.MaxCommandChars
 	if limit <= 0 {
-		limit = defaultMaxCommandChars()
+		limit = DefaultMaxCommandChars
 	}
 	for _, c := range cmds {
 		if c == "" {
@@ -162,8 +154,8 @@ func (p *Policy) CheckCommandLength(cmds ...string) error {
 	return nil
 }
 
-// CheckAllowlist 当 command_allowlist 非空时，命令须匹配至少一条白名单正则。
-func (p *Policy) CheckAllowlist(cmds ...string) error {
+// checkAllowlist 当 command_allowlist 非空时，命令须匹配至少一条白名单正则。
+func (p *Policy) checkAllowlist(cmds ...string) error {
 	if len(p.allowlistRes) == 0 {
 		return nil
 	}
@@ -185,20 +177,12 @@ func (p *Policy) CheckAllowlist(cmds ...string) error {
 	return nil
 }
 
-// CheckReadOnly 当 read_only 为 true 时拒绝写操作（Put 等）；Exec 请用 CheckReadOnlyCommand。
+// CheckReadOnly 当 read_only 为 true 时拒绝写操作（Put 等）；Exec 请统一使用 CheckExec。
 func (p *Policy) CheckReadOnly() error {
 	if p.ReadOnly {
 		return fmt.Errorf("policy is read-only")
 	}
 	return nil
-}
-
-// CheckReadOnlyCommand 在 read_only 模式下仅允许冻结的只读命令集合；ReadOnly=false 时不限制。
-func (p *Policy) CheckReadOnlyCommand(cmd string) error {
-	if !p.ReadOnly {
-		return nil
-	}
-	return checkReadOnlyCommand(cmd)
 }
 
 // checkReadOnlyCommand 校验单条命令是否属于只读冻结集合；含 shell 控制符一律拒绝。
@@ -238,13 +222,17 @@ func checkReadOnlyCommand(cmd string) error {
 	return fmt.Errorf("read-only mode: command %q not allowed", words[0])
 }
 
-// CheckCommand 对用户原始命令与最终发送串都匹配，任一命中即拒绝。
-// 顺序：长度 → 白名单 → 黑名单（denylist + invoked-word）。
-func (p *Policy) CheckCommand(cmds ...string) error {
-	if err := p.CheckCommandLength(cmds...); err != nil {
+// CheckExec 原子执行 exec 子命令的全部策略校验，调用方无需也无法拆开漏调只读检查。
+// 顺序：长度 → 白名单 → 黑名单（denylist + 命令位硬安全网）→ 只读冻结集合（仅对 userCmd 判定，避免 --workdir 包装引入的 && 误杀）。
+func (p *Policy) CheckExec(userCmd, finalCmd string) error {
+	cmds := []string{userCmd}
+	if finalCmd != "" && finalCmd != userCmd {
+		cmds = append(cmds, finalCmd)
+	}
+	if err := p.checkCommandLength(cmds...); err != nil {
 		return err
 	}
-	if err := p.CheckAllowlist(cmds...); err != nil {
+	if err := p.checkAllowlist(cmds...); err != nil {
 		return err
 	}
 	for _, c := range cmds {
@@ -259,6 +247,9 @@ func (p *Policy) CheckCommand(cmds ...string) error {
 		if err := checkInvokedDeny(c); err != nil {
 			return err
 		}
+	}
+	if p.ReadOnly {
+		return checkReadOnlyCommand(userCmd)
 	}
 	return nil
 }
@@ -330,45 +321,98 @@ func firstCommandWord(seg string) string {
 	return ""
 }
 
+// HomeResolver 惰性解析远端 $HOME 的回调；仅当本地预检未拒绝且路径含 ~/ 前缀时才会调用。
+type HomeResolver func() (string, error)
+
+// HomeResolveError 包装远端 $HOME 惰性解析失败（区别于策略拒绝，供调用方映射为 connect 错误）。
+type HomeResolveError struct {
+	Err error
+}
+
+func (e *HomeResolveError) Error() string {
+	return "resolve remote home: " + e.Err.Error()
+}
+
+func (e *HomeResolveError) Unwrap() error {
+	return e.Err
+}
+
 // cleanPOSIXPath 按 POSIX 规则规范化路径，避免在 Windows 上误用 filepath.Clean 触发盘符/UNC 语义。
 func cleanPOSIXPath(p string) string {
 	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
 }
 
-// CheckWritePath 校验 put 远端路径是否在白名单内。
-// remoteHome 为远端 $HOME（可为空；若白名单含 ~/ 且 home 为空则无法匹配 ~ 项）。
-func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
-	if remotePath == "" {
-		return fmt.Errorf("remote path is empty")
+// hasDotDotSegment 在 path.Clean 折叠前拦截任意 `..` 路径段，避免 ~/../etc/passwd 被规范化抹平。
+func hasDotDotSegment(p string) bool {
+	norm := strings.ReplaceAll(p, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
 	}
-	// 远端路径一律按 POSIX 规范化，清理 . 与 ..；若仍含 .. 则拒绝
+	return false
+}
+
+func isTildePath(p string) bool {
+	return p == "~" || strings.HasPrefix(p, "~/")
+}
+
+// normalizeRemotePath 校验远端 POSIX 路径的基础语法（非空、无 .. 段、绝对或 ~/ 开头）。
+func normalizeRemotePath(remotePath string) (string, error) {
+	if remotePath == "" {
+		return "", fmt.Errorf("remote path is empty")
+	}
+	if hasDotDotSegment(remotePath) {
+		return "", fmt.Errorf("remote path must not contain ..")
+	}
 	clean := cleanPOSIXPath(remotePath)
 	if clean == "." || clean == "" {
-		return fmt.Errorf("remote path is empty")
+		return "", fmt.Errorf("remote path is empty")
 	}
 	if strings.Contains(clean, "..") {
-		return fmt.Errorf("remote path must not contain ..")
+		return "", fmt.Errorf("remote path must not contain ..")
 	}
-	// 相对路径（非 ~/ 开头且非绝对）拒绝，避免歧义
-	if !strings.HasPrefix(clean, "/") && !strings.HasPrefix(remotePath, "~/") && remotePath != "~" {
-		// 允许用户传入 ~/foo（用原始 remotePath 判断）
-		if !strings.HasPrefix(remotePath, "~/") {
-			return fmt.Errorf("remote path must be absolute or start with ~/")
-		}
+	if !strings.HasPrefix(clean, "/") && !isTildePath(clean) {
+		return "", fmt.Errorf("remote path must be absolute or start with ~/")
+	}
+	return clean, nil
+}
+
+func resolveTildePath(clean string, resolveHome HomeResolver) (remoteHome, expanded string, err error) {
+	if resolveHome == nil {
+		return "", "", fmt.Errorf("cannot expand ~ without remote home")
+	}
+	home, err := resolveHome()
+	if err != nil {
+		return "", "", &HomeResolveError{Err: err}
+	}
+	if home == "" {
+		return "", "", fmt.Errorf("cannot expand ~ without remote home")
+	}
+	rest := strings.TrimPrefix(strings.TrimPrefix(clean, "~"), "/")
+	expanded = cleanPOSIXPath(home + "/" + rest)
+	return home, expanded, nil
+}
+
+// CheckWritePath 校验 put 远端路径是否在写路径白名单内，并返回可直接传给 scp/mkdir 的规范化路径。
+// 绝对路径纯本地判定（不触发 resolveHome）；~/ 路径先本地校验语法与 .. 段，再惰性解析远端 $HOME。
+func (p *Policy) CheckWritePath(remotePath string, resolveHome HomeResolver) (string, error) {
+	clean, err := normalizeRemotePath(remotePath)
+	if err != nil {
+		return "", err
 	}
 
 	candidates := []string{clean}
-	// 若用户写了 ~/x，展开后再匹配绝对前缀白名单
-	if strings.HasPrefix(remotePath, "~/") || remotePath == "~" {
-		if remoteHome == "" {
-			return fmt.Errorf("cannot expand ~ without remote home")
+	resolved := clean
+	remoteHome := ""
+	if isTildePath(clean) {
+		var expanded string
+		remoteHome, expanded, err = resolveTildePath(clean, resolveHome)
+		if err != nil {
+			return "", err
 		}
-		rest := strings.TrimPrefix(remotePath, "~")
-		rest = strings.TrimPrefix(rest, "/")
-		expanded := cleanPOSIXPath(remoteHome + "/" + rest)
 		candidates = append(candidates, expanded)
-		// 也保留 ~/ 形式用于匹配白名单中的 ~/ 条目
-		candidates = append(candidates, remotePath)
+		resolved = expanded
 	}
 
 	for _, entry := range p.WriteAllowlist {
@@ -376,24 +420,14 @@ func (p *Policy) CheckWritePath(remotePath, remoteHome string) error {
 		if entry == "" {
 			continue
 		}
-		// 展开白名单中的 ~/
-		expandedEntry := entry
-		if strings.HasPrefix(entry, "~/") {
-			if remoteHome == "" {
-				continue
-			}
-			expandedEntry = cleanPOSIXPath(remoteHome + "/" + strings.TrimPrefix(entry, "~/"))
-			if strings.HasSuffix(entry, "/") && !strings.HasSuffix(expandedEntry, "/") {
-				expandedEntry += "/"
-			}
-		}
+		expandedEntry := expandHomeEntry(entry, remoteHome)
 		for _, cand := range candidates {
 			if matchAllow(expandedEntry, cand) || matchAllow(entry, cand) {
-				return nil
+				return resolved, nil
 			}
 		}
 	}
-	return fmt.Errorf("remote path not in write allowlist: %s", remotePath)
+	return "", fmt.Errorf("remote path not in write allowlist: %s", remotePath)
 }
 
 // matchAllow：条目以 / 结尾则前缀匹配，否则精确匹配（Spec：明确文件全路径或目录前缀）。
@@ -416,15 +450,35 @@ func matchAllow(entry, target string) bool {
 	return target == entry
 }
 
-// CheckReadPath 校验 get 远端路径是否命中 read_denylist。
-// remoteHome 为远端 $HOME，用于展开 ~/ 条目。
-func (p *Policy) CheckReadPath(remotePath, remoteHome string) error {
-	if remotePath == "" {
-		return fmt.Errorf("remote path is empty")
-	}
-	candidates, err := remotePathCandidates(remotePath, remoteHome)
+// CheckReadPath 校验 get 远端路径是否命中读路径黑名单或硬编码 /.ssh/ 安全网。
+// 本地预检阶段零网络拦截语法错误、硬编码 /.ssh/ 与可不依赖 $HOME 判定的黑名单项；
+// 仅当路径以 ~/ 开头且本地预检通过时，才惰性调用 resolveHome 展开并复检绝对路径规则。
+func (p *Policy) CheckReadPath(remotePath string, resolveHome HomeResolver) error {
+	clean, err := normalizeRemotePath(remotePath)
 	if err != nil {
 		return err
+	}
+	if p.matchesRemoteReadDeny(clean, "") {
+		return fmt.Errorf("remote read path denied: %s", remotePath)
+	}
+	if !isTildePath(clean) {
+		return nil
+	}
+	remoteHome, expanded, err := resolveTildePath(clean, resolveHome)
+	if err != nil {
+		return err
+	}
+	if p.matchesRemoteReadDeny(expanded, remoteHome) {
+		return fmt.Errorf("remote read path denied: %s", remotePath)
+	}
+	return nil
+}
+
+func (p *Policy) matchesRemoteReadDeny(target, remoteHome string) bool {
+	// 硬编码安全网：任意路径含 /.ssh/ 段一律拒读（与 CheckLocalDest 对 .git 段同思路），
+	// 不受 read_denylist=[] 配置放宽影响。
+	if containsSSHSegment(target) {
+		return true
 	}
 	for _, entry := range p.ReadDenylist {
 		entry = strings.TrimSpace(entry)
@@ -432,45 +486,11 @@ func (p *Policy) CheckReadPath(remotePath, remoteHome string) error {
 			continue
 		}
 		expandedEntry := expandHomeEntry(entry, remoteHome)
-		for _, cand := range candidates {
-			if matchDeny(entry, expandedEntry, cand) {
-				return fmt.Errorf("remote read path denied: %s", remotePath)
-			}
+		if matchDeny(entry, expandedEntry, target) {
+			return true
 		}
 	}
-	// 硬编码安全网：任意路径含 /.ssh/ 段一律拒读（与 CheckLocalDest 对 .git 段同思路），
-	// 不依赖 read_denylist 或 remoteHome 展开。
-	for _, cand := range candidates {
-		if containsSSHSegment(cand) {
-			return fmt.Errorf("remote read path denied: %s", remotePath)
-		}
-	}
-	return nil
-}
-
-func remotePathCandidates(remotePath, remoteHome string) ([]string, error) {
-	clean := cleanPOSIXPath(remotePath)
-	if clean == "." || clean == "" {
-		return nil, fmt.Errorf("remote path is empty")
-	}
-	if strings.Contains(clean, "..") {
-		return nil, fmt.Errorf("remote path must not contain ..")
-	}
-	if !strings.HasPrefix(clean, "/") && !strings.HasPrefix(remotePath, "~/") && remotePath != "~" {
-		if !strings.HasPrefix(remotePath, "~/") {
-			return nil, fmt.Errorf("remote path must be absolute or start with ~/")
-		}
-	}
-	candidates := []string{clean}
-	if strings.HasPrefix(remotePath, "~/") || remotePath == "~" {
-		if remoteHome == "" {
-			return nil, fmt.Errorf("cannot expand ~ without remote home")
-		}
-		rest := strings.TrimPrefix(strings.TrimPrefix(remotePath, "~"), "/")
-		expanded := cleanPOSIXPath(remoteHome + "/" + rest)
-		candidates = append(candidates, expanded, remotePath)
-	}
-	return candidates, nil
+	return false
 }
 
 func expandHomeEntry(entry, home string) string {
@@ -484,7 +504,7 @@ func expandHomeEntry(entry, home string) string {
 	return expanded
 }
 
-// matchDeny：authorized_keys 为后缀匹配；条目以 / 结尾为前缀；否则精确。
+// matchDeny：authorized_keys 为后缀匹配；条目以 / 结尾为前缀（含目录本身）；否则精确。
 func matchDeny(entry, expandedEntry, target string) bool {
 	if entry == "authorized_keys" {
 		return strings.HasSuffix(target, "authorized_keys") || strings.HasSuffix(target, "/authorized_keys")
@@ -495,7 +515,7 @@ func matchDeny(entry, expandedEntry, target string) bool {
 		}
 		if strings.HasPrefix(e, "~/") {
 			if strings.HasSuffix(e, "/") {
-				if strings.HasPrefix(target, e) {
+				if strings.HasPrefix(target, e) || target+"/" == e {
 					return true
 				}
 			} else if target == e || strings.HasPrefix(target, e+"/") {
@@ -584,11 +604,6 @@ func (p *Policy) checkLocalDenylistWithCase(localPath, homeDir string, caseInsen
 	return nil
 }
 
-// containsGitSegment 拒绝任意路径中的 /.git/ 段（含末尾 /.git 与相对 .git/...）。
-func containsGitSegment(p string) bool {
-	return containsGitSegmentWithCase(p, runtime.GOOS == "windows")
-}
-
 func containsGitSegmentWithCase(p string, caseInsensitive bool) bool {
 	norm := cleanPOSIXPath(filepath.ToSlash(p))
 	if caseInsensitive {
@@ -607,11 +622,6 @@ func containsSSHSegment(p string) bool {
 		return true
 	}
 	return strings.HasSuffix(norm, "/.ssh")
-}
-
-// isRepoGitPath 拒绝写入仓库根下的 .git 目录。
-func isRepoGitPath(p, repoRoot string) bool {
-	return isRepoGitPathWithCase(p, repoRoot, runtime.GOOS == "windows")
 }
 
 func isRepoGitPathWithCase(p, repoRoot string, caseInsensitive bool) bool {

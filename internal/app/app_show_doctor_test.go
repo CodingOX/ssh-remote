@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -14,8 +13,19 @@ import (
 	"github.com/CodingOX/ssh-remote/internal/runner"
 )
 
+// systemEnvFakeExec 复用真实 SystemRunner.EnvStatus 检测本机目录权限，同时拦截 SSHExec 避免外连。
+type systemEnvFakeExec struct {
+	runner.SystemRunner
+	sshExec func(ctx context.Context, opt runner.Options, host, cmd string) (*runner.ExecResult, error)
+}
+
+func (s systemEnvFakeExec) SSHExec(ctx context.Context, opt runner.Options, host, cmd string) (*runner.ExecResult, error) {
+	return s.sshExec(ctx, opt, host, cmd)
+}
+
 // ShowPolicy 在 Default() 上应暴露 write_allowlist 含 /tmp/ 与 max_command_chars=5000。
 func TestShowPolicyDefaultIncludesWriteAllowlistAndMaxCommandChars(t *testing.T) {
+	t.Parallel()
 	cfg := &Config{
 		Policy: policy.Default(),
 	}
@@ -64,8 +74,9 @@ func TestShowPolicyDefaultIncludesWriteAllowlistAndMaxCommandChars(t *testing.T)
 	}
 }
 
-// Doctor 对夹具 config 中的 prod-api 应 host_found=true 并填 user；未知 host 不探测。
+// Doctor 对夹具 config 中的 prod-api 应填充寻址字段、向 EnvStatus 传递生效 Options 并完成探活。
 func TestDoctorProdAPIHostFound(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config")
 	content := `
@@ -79,21 +90,41 @@ Host prod-api
 		t.Fatal(err)
 	}
 
+	var gotEnvOpt runner.Options
+	var probeCmd string
 	cfg := &Config{
 		SSHConfig: path,
 		Policy:    policy.Default(),
-		Timeout:   2 * time.Second,
+		Timeout:   3 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			envStatus: func(opt runner.Options) runner.EnvStatus {
+				gotEnvOpt = opt
+				return runner.EnvStatus{SSHBinary: true, SCPBinary: true, MuxEnabled: true}
+			},
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				probeCmd = command
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
 	}
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	env := Doctor(cfg, "prod-api")
 	if !env.OK {
-		t.Fatalf("expected ok (probe may fail), got error %+v", env.Error)
+		t.Fatalf("expected ok, got error %+v", env.Error)
 	}
 	if env.Action != "doctor" {
 		t.Fatalf("action=%q, want doctor", env.Action)
 	}
+	if gotEnvOpt.SSHConfig != path || gotEnvOpt.Timeout != 3*time.Second {
+		t.Fatalf("EnvStatus should receive effective runner.Options, got %+v", gotEnvOpt)
+	}
+	if probeCmd != "true" {
+		t.Fatalf("probe cmd=%q want true", probeCmd)
+	}
 
 	var result struct {
+		SSHBinary  bool   `json:"ssh_binary"`
+		SCPBinary  bool   `json:"scp_binary"`
 		HostFound  bool   `json:"host_found"`
 		User       string `json:"user"`
 		Hostname   string `json:"hostname"`
@@ -101,31 +132,97 @@ Host prod-api
 		ProxyJump  string `json:"proxy_jump"`
 		PolicyOK   bool   `json:"policy_ok"`
 		MuxEnabled bool   `json:"mux_enabled"`
+		Probe      struct {
+			ProbeOK bool `json:"probe_ok"`
+		} `json:"probe"`
 	}
 	if err := json.Unmarshal(env.Result, &result); err != nil {
 		t.Fatalf("unmarshal result: %v", err)
 	}
-	if !result.HostFound {
-		t.Fatal("host_found=false, want true")
+	if !result.SSHBinary || !result.SCPBinary || !result.HostFound || !result.PolicyOK || !result.MuxEnabled {
+		t.Fatalf("unexpected bool flags: %+v", result)
 	}
-	if result.User != "deploy" {
-		t.Fatalf("user=%q, want deploy", result.User)
+	if result.User != "deploy" || result.Hostname != "10.0.0.1" || result.Port != "2222" || result.ProxyJump != "bastion" {
+		t.Fatalf("unexpected address fields: %+v", result)
 	}
-	if result.Hostname != "10.0.0.1" {
-		t.Fatalf("hostname=%q, want 10.0.0.1", result.Hostname)
+	if !result.Probe.ProbeOK {
+		t.Fatal("expected probe.probe_ok=true")
 	}
-	if result.Port != "2222" {
-		t.Fatalf("port=%q, want 2222", result.Port)
+}
+
+func TestDoctorEnvStatusAndProbeOutcomes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("Host prod-api\n  User deploy\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if result.ProxyJump != "bastion" {
-		t.Fatalf("proxy_jump=%q, want bastion", result.ProxyJump)
+
+	t.Run("missing ssh binary skips probe", func(t *testing.T) {
+		t.Parallel()
+		cfg := &Config{
+			SSHConfig: path,
+			Policy:    policy.Default(),
+			Timeout:   2 * time.Second,
+			Runner: &fakeRunner{
+				t:          t,
+				defaultEnv: &runner.EnvStatus{SSHBinary: false, SCPBinary: false, MuxEnabled: false},
+				// sshExec 留空：ssh 缺失时不得发起探活
+			},
+		}
+		env := Doctor(cfg, "prod-api")
+		if !env.OK {
+			t.Fatalf("expected ok, got %+v", env.Error)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(env.Result, &result); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasProbe := result["probe"]; hasProbe {
+			t.Fatalf("probe must be omitted when ssh_binary=false, got %+v", result)
+		}
+	})
+
+	probeCases := []struct {
+		name     string
+		res      *runner.ExecResult
+		wantCode string
+	}{
+		{"timeout", &runner.ExecResult{ExitCode: -1, TimedOut: true}, response.CodeTimeout},
+		{"connect via ConnectErr", &runner.ExecResult{ExitCode: 1, ConnectErr: true}, response.CodeConnect},
+		{"remote_exit", &runner.ExecResult{ExitCode: 127}, response.CodeRemoteExit},
 	}
-	if !result.PolicyOK {
-		t.Fatal("policy_ok=false, want true")
-	}
-	wantMux := runtime.GOOS != "windows"
-	if result.MuxEnabled != wantMux {
-		t.Fatalf("mux_enabled=%v, want %v on %s", result.MuxEnabled, wantMux, runtime.GOOS)
+	for _, tc := range probeCases {
+		t.Run("probe/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &Config{
+				SSHConfig: path,
+				Policy:    policy.Default(),
+				Timeout:   2 * time.Second,
+				Runner: &fakeRunner{
+					t: t,
+					sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+						return tc.res, nil
+					},
+				},
+			}
+			env := Doctor(cfg, "prod-api")
+			if !env.OK {
+				t.Fatalf("doctor envelope should stay ok even when probe fails, got %+v", env.Error)
+			}
+			var result struct {
+				Probe struct {
+					ProbeOK        bool   `json:"probe_ok"`
+					ProbeErrorCode string `json:"probe_error_code"`
+				} `json:"probe"`
+			}
+			if err := json.Unmarshal(env.Result, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Probe.ProbeOK || result.Probe.ProbeErrorCode != tc.wantCode {
+				t.Fatalf("probe=%+v want probe_ok=false code=%s", result.Probe, tc.wantCode)
+			}
+		})
 	}
 }
 
@@ -141,16 +238,15 @@ func TestDoctorMuxEnabledFalseWhenCacheUnwritable(t *testing.T) {
 	}
 	t.Setenv("XDG_CACHE_HOME", blocked)
 
-	old := doctorRunner.SSHExec
-	doctorRunner.SSHExec = func(ctx context.Context, opt runner.Options, host, cmd string) (*runner.ExecResult, error) {
-		return &runner.ExecResult{ExitCode: 0}, nil
-	}
-	t.Cleanup(func() { doctorRunner.SSHExec = old })
-
 	cfg := &Config{
 		SSHConfig: path,
 		Policy:    policy.Default(),
 		Timeout:   2 * time.Second,
+		Runner: systemEnvFakeExec{
+			sshExec: func(ctx context.Context, opt runner.Options, host, cmd string) (*runner.ExecResult, error) {
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
 	}
 	env := Doctor(cfg, "prod-api")
 	if !env.OK {
@@ -168,24 +264,18 @@ func TestDoctorMuxEnabledFalseWhenCacheUnwritable(t *testing.T) {
 }
 
 func TestDoctorUnknownHostNoProbe(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config")
 	if err := os.WriteFile(path, []byte("Host other\n  User u\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	probeCalled := false
-	old := doctorRunner.SSHExec
-	doctorRunner.SSHExec = func(ctx context.Context, opt runner.Options, host, cmd string) (*runner.ExecResult, error) {
-		probeCalled = true
-		return old(ctx, opt, host, cmd)
-	}
-	t.Cleanup(func() { doctorRunner.SSHExec = old })
-
 	cfg := &Config{
 		SSHConfig: path,
 		Policy:    policy.Default(),
 		Timeout:   2 * time.Second,
+		Runner:    &fakeRunner{t: t}, // 若误触发 SSHExec 会直接失败
 	}
 	env := Doctor(cfg, "no-such-host-xyz")
 	if env.OK {
@@ -193,9 +283,6 @@ func TestDoctorUnknownHostNoProbe(t *testing.T) {
 	}
 	if env.Error == nil || env.Error.Code != response.CodeUsage {
 		t.Fatalf("want usage, got %+v", env.Error)
-	}
-	if probeCalled {
-		t.Fatal("SSHExec should not run when host not in config")
 	}
 
 	var result struct {
@@ -210,7 +297,8 @@ func TestDoctorUnknownHostNoProbe(t *testing.T) {
 }
 
 func TestDoctorEmptyHostUsage(t *testing.T) {
-	cfg := &Config{Policy: policy.Default(), Timeout: 2 * time.Second}
+	t.Parallel()
+	cfg := &Config{Policy: policy.Default(), Timeout: 2 * time.Second, Runner: &fakeRunner{t: t}}
 	env := Doctor(cfg, "")
 	if env.OK {
 		t.Fatal("expected failure")

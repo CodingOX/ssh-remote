@@ -1,9 +1,7 @@
 package policy
 
-// defaultMaxCommandChars 单条命令最大字符数（Spec §8）。
-func defaultMaxCommandChars() int {
-	return 5000
-}
+// DefaultMaxCommandChars 单条命令最大字符数（Spec §8）。
+const DefaultMaxCommandChars = 5000
 
 // defaultReadDenylist 远端 get 默认拒绝路径（前缀、精确或后缀，见 matchDeny）。
 func defaultReadDenylist() []string {

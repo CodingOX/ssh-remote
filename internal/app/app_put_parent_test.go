@@ -13,30 +13,8 @@ import (
 	"github.com/CodingOX/ssh-remote/internal/runner"
 )
 
-type putRunnerStubs struct {
-	remoteHome func(context.Context, runner.Options, string) (string, error)
-	sshExec    func(context.Context, runner.Options, string, string) (*runner.ExecResult, error)
-	scpPut     func(context.Context, runner.Options, string, string, string) (*runner.ExecResult, error)
-}
-
-func stubPutRunner(t *testing.T, stubs putRunnerStubs) func() {
-	t.Helper()
-	prev := putRunner
-	if stubs.remoteHome != nil {
-		putRunner.RemoteHome = stubs.remoteHome
-	}
-	if stubs.sshExec != nil {
-		putRunner.SSHExec = stubs.sshExec
-	}
-	if stubs.scpPut != nil {
-		putRunner.SCPPut = stubs.scpPut
-	}
-	return func() {
-		putRunner = prev
-	}
-}
-
 func TestParentDirPOSIX(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		remotePath string
 		want       string
@@ -48,6 +26,7 @@ func TestParentDirPOSIX(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.remotePath, func(t *testing.T) {
+			t.Parallel()
 			if got := parentDirPOSIX(tc.remotePath); got != tc.want {
 				t.Fatalf("parentDirPOSIX(%q) = %q, want %q", tc.remotePath, got, tc.want)
 			}
@@ -57,6 +36,7 @@ func TestParentDirPOSIX(t *testing.T) {
 
 // 精确文件白名单时，目标文件允许但父目录不在名单 → policy_denied，且不 ssh mkdir。
 func TestPutDeniesMkdirWhenParentNotInAllowlist(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	local := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(local, []byte("hi"), 0o600); err != nil {
@@ -64,16 +44,6 @@ func TestPutDeniesMkdirWhenParentNotInAllowlist(t *testing.T) {
 	}
 
 	var mkdirCalled bool
-	restore := stubPutRunner(t, putRunnerStubs{
-		sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
-			if strings.HasPrefix(command, "mkdir -p -- ") {
-				mkdirCalled = true
-			}
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-	})
-	defer restore()
-
 	cfg := &Config{
 		Policy: &policy.Policy{
 			CommandTimeoutMs: 60_000,
@@ -82,6 +52,15 @@ func TestPutDeniesMkdirWhenParentNotInAllowlist(t *testing.T) {
 			WriteAllowlist:   []string{"/tmp/agent/file.sh"},
 		},
 		Timeout: 2 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				if strings.HasPrefix(command, "mkdir -p -- ") {
+					mkdirCalled = true
+				}
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
 	}
 	env := Put(cfg, "host", local, "/tmp/agent/file.sh")
 	if env.OK {
@@ -96,6 +75,7 @@ func TestPutDeniesMkdirWhenParentNotInAllowlist(t *testing.T) {
 }
 
 func TestPutMkdirsParentBeforeSCP(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	local := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(local, []byte("hi"), 0o600); err != nil {
@@ -104,23 +84,22 @@ func TestPutMkdirsParentBeforeSCP(t *testing.T) {
 
 	var mkdirCmd string
 	var scpCalled bool
-	restore := stubPutRunner(t, putRunnerStubs{
-		sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
-			if strings.HasPrefix(command, "mkdir -p -- ") {
-				mkdirCmd = command
-			}
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-		scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
-			scpCalled = true
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-	})
-	defer restore()
-
 	cfg := &Config{
 		Policy:  policy.Default(),
 		Timeout: 2 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				if strings.HasPrefix(command, "mkdir -p -- ") {
+					mkdirCmd = command
+				}
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+			scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
+				scpCalled = true
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
 	}
 	env := Put(cfg, "host", local, "/tmp/agent/fix.sh")
 	if !env.OK {
@@ -136,32 +115,32 @@ func TestPutMkdirsParentBeforeSCP(t *testing.T) {
 }
 
 func TestPutMkdirFailureUsesRemoteFS(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	local := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(local, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	restore := stubPutRunner(t, putRunnerStubs{
-		sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
-			if strings.HasPrefix(command, "mkdir -p -- ") {
-				return &runner.ExecResult{
-					ExitCode: 1,
-					Stderr:   "mkdir: cannot create directory '/tmp/agent': Permission denied",
-				}, nil
-			}
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-		scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
-			t.Fatal("scp must not run when mkdir fails")
-			return nil, nil
-		},
-	})
-	defer restore()
-
 	cfg := &Config{
 		Policy:  policy.Default(),
 		Timeout: 2 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				if strings.HasPrefix(command, "mkdir -p -- ") {
+					return &runner.ExecResult{
+						ExitCode: 1,
+						Stderr:   "mkdir: cannot create directory '/tmp/agent': Permission denied",
+					}, nil
+				}
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+			scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
+				t.Fatal("scp must not run when mkdir fails")
+				return nil, nil
+			},
+		},
 	}
 	env := Put(cfg, "host", local, "/tmp/agent/fix.sh")
 	if env.OK {
@@ -173,6 +152,7 @@ func TestPutMkdirFailureUsesRemoteFS(t *testing.T) {
 }
 
 func TestPutSkipsMkdirWhenParentIsRoot(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	local := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(local, []byte("hi"), 0o600); err != nil {
@@ -180,19 +160,6 @@ func TestPutSkipsMkdirWhenParentIsRoot(t *testing.T) {
 	}
 
 	var mkdirCalled bool
-	restore := stubPutRunner(t, putRunnerStubs{
-		sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
-			if strings.HasPrefix(command, "mkdir -p -- ") {
-				mkdirCalled = true
-			}
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-		scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-	})
-	defer restore()
-
 	cfg := &Config{
 		Policy: &policy.Policy{
 			CommandTimeoutMs: 60_000,
@@ -201,6 +168,18 @@ func TestPutSkipsMkdirWhenParentIsRoot(t *testing.T) {
 			WriteAllowlist:   []string{"/fix.sh"},
 		},
 		Timeout: 2 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				if strings.HasPrefix(command, "mkdir -p -- ") {
+					mkdirCalled = true
+				}
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+			scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
+				return &runner.ExecResult{ExitCode: 0}, nil
+			},
+		},
 	}
 	env := Put(cfg, "host", local, "/fix.sh")
 	if !env.OK {

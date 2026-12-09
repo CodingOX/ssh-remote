@@ -25,6 +25,22 @@ type Options struct {
 	DisableMux bool
 }
 
+// EnvStatus 描述本机系统 OpenSSH 工具链与连接复用（ControlMaster）可用性。
+type EnvStatus struct {
+	SSHBinary  bool
+	SCPBinary  bool
+	MuxEnabled bool
+}
+
+// TransferFailure 描述 scp 或远端目录准备非零退出时的中性错误分类（不耦合上层 JSON 错误码）。
+type TransferFailure string
+
+const (
+	TransferFailureNone     TransferFailure = ""
+	TransferFailureConnect  TransferFailure = "connect"
+	TransferFailureRemoteFS TransferFailure = "remote_fs"
+)
+
 // ExecResult 远程命令结果。
 type ExecResult struct {
 	ExitCode  int
@@ -33,8 +49,83 @@ type ExecResult struct {
 	Truncated bool
 	// TimedOut 是否因超时被杀
 	TimedOut bool
-	// ConnectErr 是否更像连接/ssh 客户端失败（无远端退出码语义）
+	// ConnectErr 是否为 OpenSSH 连接/传输握手失败（例如 ssh 退出码 255）
 	ConnectErr bool
+}
+
+// TransferFailure 基于退出码与 stderr 将传输/远端目录失败归类为连接错误或远端文件系统错误。
+func (r *ExecResult) TransferFailure() TransferFailure {
+	if r == nil {
+		return TransferFailureNone
+	}
+	return ClassifyTransferFailure(r.ExitCode, r.Stderr)
+}
+
+// ClassifyTransferFailure 根据 scp/ssh 非零退出时的 stderr 区分连接失败与远端文件系统失败。
+// 无路径上下文的 Permission denied（认证失败）归为 connect；带 scp:/mkdir: 路径上下文的归为 remote_fs。
+func ClassifyTransferFailure(exitCode int, stderr string) TransferFailure {
+	if exitCode == 0 {
+		return TransferFailureNone
+	}
+	if isConnectStderr(stderr) {
+		return TransferFailureConnect
+	}
+	if isRemoteFSStderr(stderr) {
+		return TransferFailureRemoteFS
+	}
+	return TransferFailureConnect
+}
+
+func isConnectStderr(stderr string) bool {
+	return strings.Contains(stderr, "Connection refused") ||
+		strings.Contains(stderr, "Could not resolve") ||
+		strings.Contains(stderr, "Host key verification failed") ||
+		strings.Contains(stderr, "Network is unreachable") ||
+		strings.Contains(stderr, "Permission denied (publickey") ||
+		strings.Contains(stderr, "Permission denied, please try again")
+}
+
+func isRemoteFSStderr(stderr string) bool {
+	if strings.Contains(stderr, "No such file") ||
+		strings.Contains(stderr, "not a regular file") ||
+		strings.Contains(stderr, "Is a directory") {
+		return true
+	}
+	// 带路径上下文的权限错误（scp: <path>: Permission denied / mkdir: ... Permission denied）
+	if strings.Contains(stderr, "Permission denied") &&
+		(strings.Contains(stderr, "scp:") || strings.Contains(stderr, "mkdir:")) {
+		return true
+	}
+	return false
+}
+
+// SystemRunner 调用本机系统 OpenSSH（ssh/scp）的默认生产适配器。
+type SystemRunner struct{}
+
+// SSHExec 通过系统 ssh 执行单条远端命令。
+func (SystemRunner) SSHExec(ctx context.Context, opt Options, host, command string) (*ExecResult, error) {
+	return SSHExec(ctx, opt, host, command)
+}
+
+// SCPGet 通过系统 scp 下载远端普通文件。
+func (SystemRunner) SCPGet(ctx context.Context, opt Options, host, remotePath, localPath string) (*ExecResult, error) {
+	return SCPGet(ctx, opt, host, remotePath, localPath)
+}
+
+// SCPPut 通过系统 scp 上传本机普通文件。
+func (SystemRunner) SCPPut(ctx context.Context, opt Options, host, localPath, remotePath string) (*ExecResult, error) {
+	return SCPPut(ctx, opt, host, localPath, remotePath)
+}
+
+// EnvStatus 探测本机 ssh/scp 二进制与生效选项下的连接复用状态。
+func (SystemRunner) EnvStatus(opt Options) EnvStatus {
+	sshPath, _ := exec.LookPath("ssh")
+	scpPath, _ := exec.LookPath("scp")
+	return EnvStatus{
+		SSHBinary:  sshPath != "",
+		SCPBinary:  scpPath != "",
+		MuxEnabled: MuxEnabled(opt),
+	}
 }
 
 // SSHExec 执行：ssh [opts] host -- command
@@ -51,9 +142,17 @@ func SSHExec(ctx context.Context, opt Options, host, command string) (*ExecResul
 	return runCaptured(ctx, opt, "ssh", args)
 }
 
-// RemoteHome 通过 ssh 读取远端 $HOME。
-func RemoteHome(ctx context.Context, opt Options, host string) (string, error) {
-	res, err := SSHExec(ctx, opt, host, `printf %s "$HOME"`)
+// RemoteHomeCmd 读取远端 $HOME 的单条非交互命令。
+const RemoteHomeCmd = `printf %s "$HOME"`
+
+// ResolveRemoteHome 通过给定的 SSHExec 函数解析远端 $HOME，供 app 接缝与包级 RemoteHome 复用。
+func ResolveRemoteHome(
+	ctx context.Context,
+	execFn func(context.Context, Options, string, string) (*ExecResult, error),
+	opt Options,
+	host string,
+) (string, error) {
+	res, err := execFn(ctx, opt, host, RemoteHomeCmd)
 	if err != nil {
 		return "", err
 	}
@@ -68,6 +167,11 @@ func RemoteHome(ctx context.Context, opt Options, host string) (string, error) {
 		return "", fmt.Errorf("empty remote home")
 	}
 	return home, nil
+}
+
+// RemoteHome 通过 ssh 读取远端 $HOME。
+func RemoteHome(ctx context.Context, opt Options, host string) (string, error) {
+	return ResolveRemoteHome(ctx, SSHExec, opt, host)
 }
 
 // SCPGet 下载：scp [opts] host:remote local
@@ -238,8 +342,8 @@ func runCaptured(ctx context.Context, opt Options, bin string, args []string) (*
 				res.ConnectErr = true
 			}
 			if bin == "scp" && res.ExitCode != 0 {
-				// scp 非 0 多数为传输/连接问题
-				res.ConnectErr = true
+				// 仅在 stderr 指向连接/认证问题时标记 ConnectErr，区分于远端路径权限/缺失
+				res.ConnectErr = ClassifyTransferFailure(res.ExitCode, res.Stderr) == TransferFailureConnect
 			}
 			return res, nil
 		}

@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -202,5 +204,102 @@ func TestLimitedBufferTruncates(t *testing.T) {
 	}
 	if !b.truncated {
 		t.Fatal("expected truncated")
+	}
+}
+
+func TestClassifyTransferFailure(t *testing.T) {
+	if got := ClassifyTransferFailure(0, ""); got != TransferFailureNone {
+		t.Fatalf("exit 0: got %q want %q", got, TransferFailureNone)
+	}
+
+	remoteFSCases := []struct {
+		name   string
+		stderr string
+	}{
+		{"scp permission denied", "scp: /tmp/x: Permission denied"},
+		{"mkdir permission denied", "mkdir: cannot create directory '/tmp/agent': Permission denied"},
+		{"no such file", "scp: /tmp/x: No such file or directory"},
+		{"not regular file", "scp: /tmp/x: not a regular file"},
+		{"is directory", "scp: /tmp/x: Is a directory"},
+	}
+	for _, tc := range remoteFSCases {
+		t.Run("remote_fs/"+tc.name, func(t *testing.T) {
+			res := &ExecResult{ExitCode: 1, Stderr: tc.stderr}
+			if got := res.TransferFailure(); got != TransferFailureRemoteFS {
+				t.Fatalf("TransferFailure(%q) = %q, want %q", tc.stderr, got, TransferFailureRemoteFS)
+			}
+		})
+	}
+
+	connectCases := []struct {
+		name   string
+		stderr string
+	}{
+		{"connection refused", "ssh: connect to host 10.0.0.1 port 22: Connection refused"},
+		{"could not resolve", "ssh: Could not resolve hostname bad.example: nodename nor servname provided"},
+		{"publickey", "deploy@host: Permission denied (publickey,password)."},
+		{"try again", "Permission denied, please try again."},
+		{"bare permission denied", "Permission denied"},
+		{"host key", "Host key verification failed."},
+		{"unreachable", "ssh: connect to host 10.0.0.1 port 22: Network is unreachable"},
+		{"unknown defaults connect", "scp: some unexpected error"},
+	}
+	for _, tc := range connectCases {
+		t.Run("connect/"+tc.name, func(t *testing.T) {
+			res := &ExecResult{ExitCode: 1, Stderr: tc.stderr}
+			if got := res.TransferFailure(); got != TransferFailureConnect {
+				t.Fatalf("TransferFailure(%q) = %q, want %q", tc.stderr, got, TransferFailureConnect)
+			}
+		})
+	}
+}
+
+func TestResolveRemoteHome(t *testing.T) {
+	t.Run("trims output and uses RemoteHomeCmd", func(t *testing.T) {
+		var gotCmd string
+		home, err := ResolveRemoteHome(context.Background(), func(ctx context.Context, opt Options, host, cmd string) (*ExecResult, error) {
+			gotCmd = cmd
+			return &ExecResult{ExitCode: 0, Stdout: "/home/deploy\n"}, nil
+		}, Options{}, "prod-api")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if home != "/home/deploy" {
+			t.Fatalf("home=%q want /home/deploy", home)
+		}
+		if gotCmd != RemoteHomeCmd {
+			t.Fatalf("cmd=%q want %q", gotCmd, RemoteHomeCmd)
+		}
+	})
+
+	t.Run("propagates errors and invalid outputs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			res  *ExecResult
+			err  error
+		}{
+			{"exec err", nil, errors.New("boom")},
+			{"timeout", &ExecResult{TimedOut: true, ExitCode: -1}, nil},
+			{"non-zero", &ExecResult{ExitCode: 255, Stderr: "Connection refused"}, nil},
+			{"empty home", &ExecResult{ExitCode: 0, Stdout: "   \n"}, nil},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ResolveRemoteHome(context.Background(), func(ctx context.Context, opt Options, host, cmd string) (*ExecResult, error) {
+					return tc.res, tc.err
+				}, Options{}, "prod-api")
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+			})
+		}
+	})
+}
+
+func TestSystemRunnerEnvStatusRespectsDisableMux(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	st := (SystemRunner{}).EnvStatus(Options{DisableMux: true})
+	if st.MuxEnabled {
+		t.Fatal("EnvStatus(DisableMux: true) must report MuxEnabled=false")
 	}
 }

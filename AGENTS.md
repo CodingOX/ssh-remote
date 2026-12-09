@@ -33,7 +33,7 @@
 
 ## 必须成对同步的契约面
 
-- **增改 `policy.toml` 键**：须同步 `internal/policy/policy.go`（`Policy` 结构体 + `allowed` 严格白名单 + `Load` 赋值）、`internal/app/app.go`（`policySnapshot`）、`config/policy.example.toml`、`skill/ssh-remote/references/configuration.md` 与 `docs/quickstart.md`。
+- **增改 `policy.toml` 键**：须同步 `internal/policy/policy.go`（`Policy` 结构体 + `Snapshot` 结构体与方法；未知键校验已由 `go-toml/v2` `DisallowUnknownFields` 自动覆盖）、`config/policy.example.toml`、`skill/ssh-remote/references/configuration.md` 与 `docs/quickstart.md`。
 - **增改子命令、flag、JSON 字段或退出码**：须同步 `cmd/ssh-remote/main.go`（含 `helpText()`）、`skill/ssh-remote/SKILL.md`、`skill/ssh-remote/references/json-contract.md` 与 `README.md`。
 - **增改 npm 平台矩阵或包 Scope**：须同步 `npm/ssh-remote/package.json`、`npm/ssh-remote/bin/ssh-remote.js` 与 `npm/scripts/platforms.js`（由 `npm/test/wrapper.test.js` 强校验一致性）。
 - **同步外部 Skill 副本**：改动 `skill/ssh-remote/` 后，若需同步到外部 Skill 仓库（如 `skills-hub`）或本机 `.gemini/config/skills/ssh-remote`，**只能按文件增量同步**，严禁整目录覆盖以免冲掉外部定制规则。

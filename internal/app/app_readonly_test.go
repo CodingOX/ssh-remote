@@ -14,26 +14,19 @@ import (
 
 // read_only=true 时 Put 在策略层即拒，不得发起 scp。
 func TestPutDeniesWhenReadOnly(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	local := filepath.Join(dir, "x.txt")
 	if err := os.WriteFile(local, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	var scpCalled bool
-	restore := stubPutRunner(t, putRunnerStubs{
-		scpPut: func(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error) {
-			scpCalled = true
-			return &runner.ExecResult{ExitCode: 0}, nil
-		},
-	})
-	defer restore()
-
 	p := policy.Default()
 	p.ReadOnly = true
 	cfg := &Config{
 		Policy:  p,
 		Timeout: 2 * time.Second,
+		Runner:  &fakeRunner{t: t}, // 任何远程调用都会直接 t.Fatalf
 	}
 	env := Put(cfg, "no-such-host-xyz", local, "/tmp/x.txt")
 	if env.OK {
@@ -42,18 +35,17 @@ func TestPutDeniesWhenReadOnly(t *testing.T) {
 	if env.Error == nil || env.Error.Code != response.CodePolicyDenied {
 		t.Fatalf("want policy_denied, got %+v", env.Error)
 	}
-	if scpCalled {
-		t.Fatal("must not scp when read_only=true")
-	}
 }
 
 // read_only=true 时 Exec 非只读命令在策略层即拒，不得发起 ssh。
 func TestExecDeniesNonReadOnlyCommandWhenReadOnly(t *testing.T) {
+	t.Parallel()
 	p := policy.Default()
 	p.ReadOnly = true
 	cfg := &Config{
 		Policy:  p,
 		Timeout: 2 * time.Second,
+		Runner:  &fakeRunner{t: t},
 	}
 	env := Exec(cfg, "no-such-host-xyz", []string{"systemctl", "restart", "nginx"})
 	if env.OK {
@@ -64,25 +56,28 @@ func TestExecDeniesNonReadOnlyCommandWhenReadOnly(t *testing.T) {
 	}
 }
 
-// read_only=true 时 Exec 只读命令通过策略检查，会走到 ssh（假 host 表现为 connect）。
+// read_only=true 时 Exec 只读命令通过策略检查并抵达 Runner 接缝，无需拉起真实系统 ssh。
 func TestExecAllowsReadOnlyCommandWhenReadOnly(t *testing.T) {
+	t.Parallel()
 	p := policy.Default()
 	p.ReadOnly = true
+	var gotCmd string
 	cfg := &Config{
 		Policy:  p,
 		Timeout: 2 * time.Second,
+		Runner: &fakeRunner{
+			t: t,
+			sshExec: func(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error) {
+				gotCmd = command
+				return &runner.ExecResult{ExitCode: 0, Stdout: "Filesystem Size Used\n"}, nil
+			},
+		},
 	}
-	env := Exec(cfg, "no-such-host-xyz", []string{"df", "-h"})
-	if env.OK {
-		t.Fatal("expected failure (connect to fake host)")
+	env := Exec(cfg, "prod-api", []string{"df", "-h"})
+	if !env.OK {
+		t.Fatalf("read-only allowed command should succeed via fake runner, got %+v", env.Error)
 	}
-	if env.Error == nil {
-		t.Fatal("expected error envelope")
-	}
-	if env.Error.Code == response.CodePolicyDenied {
-		t.Fatalf("read-only allowed command must not be policy_denied, got %+v", env.Error)
-	}
-	if env.Error.Code != response.CodeConnect {
-		t.Fatalf("want connect after read-only check passes, got %+v", env.Error)
+	if gotCmd != "df -h" {
+		t.Fatalf("executed command = %q, want %q", gotCmd, "df -h")
 	}
 }

@@ -3,9 +3,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -18,6 +18,15 @@ import (
 	"github.com/CodingOX/ssh-remote/internal/version"
 )
 
+// Runner 定义 app 依赖的系统 OpenSSH 执行与环境探测接缝。
+// 为 nil 时默认使用 runner.SystemRunner；单测可注入内存适配器实现并行确定性验证。
+type Runner interface {
+	SSHExec(ctx context.Context, opt runner.Options, host, command string) (*runner.ExecResult, error)
+	SCPGet(ctx context.Context, opt runner.Options, host, remotePath, localPath string) (*runner.ExecResult, error)
+	SCPPut(ctx context.Context, opt runner.Options, host, localPath, remotePath string) (*runner.ExecResult, error)
+	EnvStatus(opt runner.Options) runner.EnvStatus
+}
+
 // Config 一次 CLI 调用的全局选项。
 type Config struct {
 	SSHConfig  string
@@ -25,6 +34,14 @@ type Config struct {
 	Timeout    time.Duration // 0 表示用 policy
 	Workdir    string
 	Policy     *policy.Policy
+	Runner     Runner // 为 nil 时默认使用 runner.SystemRunner
+}
+
+func (c *Config) runner() Runner {
+	if c != nil && c.Runner != nil {
+		return c.Runner
+	}
+	return runner.SystemRunner{}
 }
 
 // LoadPolicy 加载策略到 cfg。
@@ -47,15 +64,22 @@ func (c *Config) timeout() time.Duration {
 	if c.Timeout > 0 {
 		return c.Timeout
 	}
-	return time.Duration(c.Policy.CommandTimeoutMs) * time.Millisecond
+	if c.Policy != nil {
+		return time.Duration(c.Policy.CommandTimeoutMs) * time.Millisecond
+	}
+	return time.Duration(policy.Default().CommandTimeoutMs) * time.Millisecond
 }
 
 func (c *Config) runnerOpt() runner.Options {
+	maxOut := policy.Default().MaxOutputBytes
+	if c.Policy != nil {
+		maxOut = c.Policy.MaxOutputBytes
+	}
 	return runner.Options{
 		SSHConfig: c.SSHConfig,
 		Timeout:   c.timeout(),
-		MaxStdout: c.Policy.MaxOutputBytes,
-		MaxStderr: c.Policy.MaxOutputBytes,
+		MaxStdout: maxOut,
+		MaxStderr: maxOut,
 	}
 }
 
@@ -90,16 +114,29 @@ func okEnv(action, host string, timeout time.Duration, truncated bool, result an
 	}
 }
 
-// denyRemoteReadWithoutHome 在尚未解析远端 $HOME 时，对明确命中 read_denylist 的 ~/ 路径本地拒读。
-func denyRemoteReadWithoutHome(remotePath string) bool {
-	if strings.HasPrefix(remotePath, "~/.ssh/") || remotePath == "~/.ssh" {
-		return true
+// lazyRemoteHome 返回单次调用内带缓存的远端 $HOME 惰性解析器（仅当 policy 需要展开 ~/ 时才发 SSH）。
+func lazyRemoteHome(ctx context.Context, r Runner, opt runner.Options, host string) policy.HomeResolver {
+	var (
+		resolved bool
+		cached   string
+		cacheErr error
+	)
+	return func() (string, error) {
+		if !resolved {
+			cached, cacheErr = runner.ResolveRemoteHome(ctx, r.SSHExec, opt, host)
+			resolved = true
+		}
+		return cached, cacheErr
 	}
-	if strings.HasSuffix(remotePath, "authorized_keys") ||
-		strings.HasSuffix(remotePath, "/authorized_keys") {
-		return true
+}
+
+// remotePathErrorCode 区分惰性解析远端 $HOME 失败（connect）与策略拒绝（policy_denied）。
+func remotePathErrorCode(err error) string {
+	var homeErr *policy.HomeResolveError
+	if errors.As(err, &homeErr) {
+		return response.CodeConnect
 	}
-	return false
+	return response.CodePolicyDenied
 }
 
 func userHomeDir() string {
@@ -118,42 +155,12 @@ func repoRootDir() string {
 	return wd
 }
 
-// classifyTransferError 根据 scp/ssh 非零退出时的 stderr 区分 connect 与 remote_fs。
-// 无路径上下文的 Permission denied（认证失败）算 connect；scp/mkdir 带路径的才算 remote_fs。
-func classifyTransferError(exitCode int, stderr string) string {
-	if exitCode == 0 {
-		return ""
-	}
-	if isConnectStderr(stderr) {
-		return response.CodeConnect
-	}
-	if isRemoteFSStderr(stderr) {
+// transferErrorCode 将 runner 中性传输失败分类映射为 CLI 合同错误码。
+func transferErrorCode(res *runner.ExecResult) string {
+	if res != nil && res.TransferFailure() == runner.TransferFailureRemoteFS {
 		return response.CodeRemoteFS
 	}
 	return response.CodeConnect
-}
-
-func isConnectStderr(stderr string) bool {
-	return strings.Contains(stderr, "Connection refused") ||
-		strings.Contains(stderr, "Could not resolve") ||
-		strings.Contains(stderr, "Host key verification failed") ||
-		strings.Contains(stderr, "Network is unreachable") ||
-		strings.Contains(stderr, "Permission denied (publickey") ||
-		strings.Contains(stderr, "Permission denied, please try again")
-}
-
-func isRemoteFSStderr(stderr string) bool {
-	if strings.Contains(stderr, "No such file") ||
-		strings.Contains(stderr, "not a regular file") ||
-		strings.Contains(stderr, "Is a directory") {
-		return true
-	}
-	// 带路径上下文的权限错误（scp: <path>: Permission denied / mkdir: ... Permission denied）
-	if strings.Contains(stderr, "Permission denied") &&
-		(strings.Contains(stderr, "scp:") || strings.Contains(stderr, "mkdir:")) {
-		return true
-	}
-	return false
 }
 
 // parentDirPOSIX 返回远端路径的 POSIX 父目录（保留 ~/ 形式）。
@@ -169,41 +176,21 @@ func parentDirPOSIX(remotePath string) string {
 	return dir
 }
 
-// putRunner 供 Put 调用的 runner 入口，测试时可替换。
-var putRunner = struct {
-	RemoteHome func(context.Context, runner.Options, string) (string, error)
-	SSHExec    func(context.Context, runner.Options, string, string) (*runner.ExecResult, error)
-	SCPPut     func(context.Context, runner.Options, string, string, string) (*runner.ExecResult, error)
-}{
-	RemoteHome: runner.RemoteHome,
-	SSHExec:    runner.SSHExec,
-	SCPPut:     runner.SCPPut,
-}
-
-// expandRemotePath 将 ~/ 前缀展开为远端绝对路径（与 scp 目标一致）。
-func expandRemotePath(remotePath, remoteHome string) string {
-	if strings.HasPrefix(remotePath, "~/") && remoteHome != "" {
-		rest := strings.TrimPrefix(remotePath, "~/")
-		return strings.TrimRight(remoteHome, "/") + "/" + rest
-	}
-	return remotePath
-}
-
 // ensureRemoteParent 在白名单内为目标路径创建父目录；失败时返回非 nil Envelope。
-func ensureRemoteParent(ctx context.Context, c *Config, host, remotePath, remoteHome string) *response.Envelope {
+func ensureRemoteParent(ctx context.Context, c *Config, host, remotePath string, resolveHome policy.HomeResolver) *response.Envelope {
 	parent := parentDirPOSIX(remotePath)
 	// 根目录或无父目录时无需 mkdir
 	if parent == "" || parent == "/" || parent == "~" {
 		return nil
 	}
-	if err := c.Policy.CheckWritePath(parent, remoteHome); err != nil {
+	mkdirPath, err := c.Policy.CheckWritePath(parent, resolveHome)
+	if err != nil {
 		to := c.timeout()
-		env := fail("put", host, response.CodePolicyDenied, err.Error(), to, nil)
+		env := fail("put", host, remotePathErrorCode(err), err.Error(), to, nil)
 		return &env
 	}
-	mkdirPath := expandRemotePath(parent, remoteHome)
 	cmd := fmt.Sprintf("mkdir -p -- %s", runner.ShellQuote(mkdirPath))
-	res, err := putRunner.SSHExec(ctx, c.runnerOpt(), host, cmd)
+	res, err := c.runner().SSHExec(ctx, c.runnerOpt(), host, cmd)
 	if err != nil {
 		to := c.timeout()
 		env := fail("put", host, response.CodeInternal, err.Error(), to, nil)
@@ -216,49 +203,12 @@ func ensureRemoteParent(ctx context.Context, c *Config, host, remotePath, remote
 	}
 	if res.ExitCode != 0 {
 		to := c.timeout()
-		code := classifyTransferError(res.ExitCode, res.Stderr)
+		code := transferErrorCode(res)
 		env := fail("put", host, code,
 			fmt.Sprintf("mkdir failed: %s", strings.TrimSpace(res.Stderr)), to, nil)
 		return &env
 	}
 	return nil
-}
-
-// policySnapshot 将生效策略序列化为冻结 JSON 形状（空切片保留键）。
-func policySnapshot(p *policy.Policy, policyPath string) map[string]any {
-	cmdAllow := p.CommandAllowlist
-	if cmdAllow == nil {
-		cmdAllow = []string{}
-	}
-	cmdDeny := p.CommandDenylist
-	if cmdDeny == nil {
-		cmdDeny = []string{}
-	}
-	writeAllow := p.WriteAllowlist
-	if writeAllow == nil {
-		writeAllow = []string{}
-	}
-	readDeny := p.ReadDenylist
-	if readDeny == nil {
-		readDeny = []string{}
-	}
-	localDeny := p.LocalDenylist
-	if localDeny == nil {
-		localDeny = []string{}
-	}
-	return map[string]any{
-		"policy_path":        policyPath,
-		"command_timeout_ms": p.CommandTimeoutMs,
-		"max_output_bytes":   p.MaxOutputBytes,
-		"max_file_bytes":     p.MaxFileBytes,
-		"max_command_chars":  p.MaxCommandChars,
-		"read_only":          p.ReadOnly,
-		"command_denylist":   cmdDeny,
-		"command_allowlist":  cmdAllow,
-		"write_allowlist":    writeAllow,
-		"read_denylist":      readDeny,
-		"local_denylist":     localDeny,
-	}
 }
 
 // ensureEffectivePolicy 保证 cfg 上有生效策略与 policy_path（文件缺失时用内置默认）。
@@ -288,22 +238,12 @@ func ShowPolicy(c *Config) response.Envelope {
 		return fail("policy", "", response.CodeInternal, err.Error(), to, nil)
 	}
 	to := c.timeout()
-	return okEnv("policy", "", to, false, policySnapshot(p, path))
-}
-
-// doctorRunner 供 Doctor 调用的 runner 入口，测试时可替换。
-var doctorRunner = struct {
-	SSHExec func(context.Context, runner.Options, string, string) (*runner.ExecResult, error)
-}{
-	SSHExec: runner.SSHExec,
+	return okEnv("policy", "", to, false, p.Snapshot(path))
 }
 
 // doctorResult 诊断报告冻结形状（空字段保留键）。
 func doctorResult(host string, cfg *Config, entries []sshconfig.HostEntry) map[string]any {
-	sshPath, _ := exec.LookPath("ssh")
-	scpPath, _ := exec.LookPath("scp")
-	sshOK := sshPath != ""
-	scpOK := scpPath != ""
+	env := cfg.runner().EnvStatus(cfg.runnerOpt())
 
 	var match *sshconfig.HostEntry
 	for i := range entries {
@@ -315,15 +255,15 @@ func doctorResult(host string, cfg *Config, entries []sshconfig.HostEntry) map[s
 	hostFound := match != nil
 
 	result := map[string]any{
-		"ssh_binary":  sshOK,
-		"scp_binary":  scpOK,
+		"ssh_binary":  env.SSHBinary,
+		"scp_binary":  env.SCPBinary,
 		"host_found":  hostFound,
 		"hostname":    "",
 		"user":        "",
 		"port":        "",
 		"proxy_jump":  "",
 		"policy_ok":   cfg.Policy != nil,
-		"mux_enabled": runner.MuxEnabled(runner.Options{}),
+		"mux_enabled": env.MuxEnabled,
 	}
 	if match != nil {
 		result["hostname"] = match.HostName
@@ -341,7 +281,7 @@ func probeHost(ctx context.Context, c *Config, host string, result map[string]an
 	if !hostFound || !sshOK {
 		return
 	}
-	res, err := doctorRunner.SSHExec(ctx, c.runnerOpt(), host, "true")
+	res, err := c.runner().SSHExec(ctx, c.runnerOpt(), host, "true")
 	probe := map[string]any{}
 	if err != nil {
 		probe["probe_ok"] = false
@@ -357,7 +297,7 @@ func probeHost(ctx context.Context, c *Config, host string, result map[string]an
 		result["probe"] = probe
 		return
 	}
-	if res.ConnectErr && res.ExitCode == 255 {
+	if res.ConnectErr {
 		probe["probe_ok"] = false
 		probe["probe_error_code"] = response.CodeConnect
 		probe["message"] = "ssh connect failed"
@@ -456,16 +396,12 @@ func ExecCommand(c *Config, host, command string) response.Envelope {
 	userCmd := command
 	finalCmd := runner.WrapWorkdir(c.Workdir, userCmd)
 
-	if err := c.Policy.CheckCommand(userCmd, finalCmd); err != nil {
-		return fail("exec", host, response.CodePolicyDenied, err.Error(), to, nil)
-	}
-	// 只读策略：仅允许冻结的只读命令集合
-	if err := c.Policy.CheckReadOnlyCommand(userCmd); err != nil {
+	if err := c.Policy.CheckExec(userCmd, finalCmd); err != nil {
 		return fail("exec", host, response.CodePolicyDenied, err.Error(), to, nil)
 	}
 
 	ctx := context.Background()
-	res, err := runner.SSHExec(ctx, c.runnerOpt(), host, finalCmd)
+	res, err := c.runner().SSHExec(ctx, c.runnerOpt(), host, finalCmd)
 	if err != nil {
 		return fail("exec", host, response.CodeInternal, err.Error(), to, nil)
 	}
@@ -489,7 +425,7 @@ func ExecCommand(c *Config, host, command string) response.Envelope {
 		env.Meta.Truncated = res.Truncated
 		return env
 	}
-	if res.ConnectErr && res.ExitCode == 255 {
+	if res.ConnectErr {
 		env := fail("exec", host, response.CodeConnect,
 			fmt.Sprintf("ssh connect failed: %s", strings.TrimSpace(res.Stderr)), to, result)
 		env.Meta.Truncated = res.Truncated
@@ -519,29 +455,19 @@ func Get(c *Config, host, remotePath, localPath string) response.Envelope {
 		return fail("get", host, response.CodePolicyDenied, err.Error(), to, nil)
 	}
 
-	// 读路径策略：绝对路径纯本地判定；~/ 敏感路径不解析 home 即拒，其余才 ssh 取 $HOME
-	remoteHome := ""
-	if strings.HasPrefix(remotePath, "~/") || remotePath == "~" {
-		if denyRemoteReadWithoutHome(remotePath) {
-			return fail("get", host, response.CodePolicyDenied,
-				fmt.Sprintf("remote read path denied: %s", remotePath), to, nil)
-		}
-		home, err := runner.RemoteHome(context.Background(), c.runnerOpt(), host)
-		if err != nil {
-			return fail("get", host, response.CodeConnect, "resolve remote home: "+err.Error(), to, nil)
-		}
-		remoteHome = home
-	}
-	if err := c.Policy.CheckReadPath(remotePath, remoteHome); err != nil {
-		return fail("get", host, response.CodePolicyDenied, err.Error(), to, nil)
+	ctx := context.Background()
+	opt := c.runnerOpt()
+	r := c.runner()
+
+	// 读路径策略：由 policy 统一本地预检 + 惰性解析远端 $HOME
+	if err := c.Policy.CheckReadPath(remotePath, lazyRemoteHome(ctx, r, opt, host)); err != nil {
+		return fail("get", host, remotePathErrorCode(err), err.Error(), to, nil)
 	}
 
 	// 传输前尽力探测远端大小
-	ctx := context.Background()
-	opt := c.runnerOpt()
 	sizeCmd := fmt.Sprintf("stat -c %%s %s 2>/dev/null || stat -f %%z %s 2>/dev/null",
 		runner.ShellQuote(remotePath), runner.ShellQuote(remotePath))
-	if st, err := runner.SSHExec(ctx, opt, host, sizeCmd); err == nil && st.ExitCode == 0 {
+	if st, err := r.SSHExec(ctx, opt, host, sizeCmd); err == nil && st.ExitCode == 0 {
 		var sz int64
 		if _, scanErr := fmt.Sscan(strings.TrimSpace(st.Stdout), &sz); scanErr == nil {
 			if sz > c.Policy.MaxFileBytes {
@@ -552,7 +478,7 @@ func Get(c *Config, host, remotePath, localPath string) response.Envelope {
 	}
 
 	// remotePath 含空格时由 runner 经 exec.Command 单 argv 传递，无需 shell 拼接。
-	res, err := runner.SCPGet(ctx, opt, host, remotePath, localPath)
+	res, err := r.SCPGet(ctx, opt, host, remotePath, localPath)
 	if err != nil {
 		return fail("get", host, response.CodeInternal, err.Error(), to, nil)
 	}
@@ -562,7 +488,7 @@ func Get(c *Config, host, remotePath, localPath string) response.Envelope {
 	}
 	if res.ExitCode != 0 {
 		_ = os.Remove(localPath)
-		code := classifyTransferError(res.ExitCode, res.Stderr)
+		code := transferErrorCode(res)
 		return fail("get", host, code,
 			fmt.Sprintf("scp failed: %s", strings.TrimSpace(res.Stderr)), to, nil)
 	}
@@ -614,28 +540,20 @@ func Put(c *Config, host, localPath, remotePath string) response.Envelope {
 
 	ctx := context.Background()
 	opt := c.runnerOpt()
+	r := c.runner()
+	resolveHome := lazyRemoteHome(ctx, r, opt, host)
 
-	// 写路径策略：绝对路径纯本地判定；~/ 路径才解析远端 $HOME
-	remoteHome := ""
-	if strings.HasPrefix(remotePath, "~/") || remotePath == "~" {
-		home, err := putRunner.RemoteHome(ctx, opt, host)
-		if err != nil {
-			return fail("put", host, response.CodeConnect, "resolve remote home: "+err.Error(), to, nil)
-		}
-		remoteHome = home
-	}
-	if err := c.Policy.CheckWritePath(remotePath, remoteHome); err != nil {
-		return fail("put", host, response.CodePolicyDenied, err.Error(), to, nil)
+	// 写路径策略：由 policy 统一校验并返回可直接传给 scp 的规范化远端路径
+	scpRemote, err := c.Policy.CheckWritePath(remotePath, resolveHome)
+	if err != nil {
+		return fail("put", host, remotePathErrorCode(err), err.Error(), to, nil)
 	}
 
-	if env := ensureRemoteParent(ctx, c, host, remotePath, remoteHome); env != nil {
+	if env := ensureRemoteParent(ctx, c, host, remotePath, resolveHome); env != nil {
 		return *env
 	}
 
-	// scp 目标：若用户给 ~/，展开为绝对路径更稳
-	scpRemote := expandRemotePath(remotePath, remoteHome)
-
-	res, err := putRunner.SCPPut(ctx, opt, host, localPath, scpRemote)
+	res, err := r.SCPPut(ctx, opt, host, localPath, scpRemote)
 	if err != nil {
 		return fail("put", host, response.CodeInternal, err.Error(), to, nil)
 	}
@@ -643,7 +561,7 @@ func Put(c *Config, host, localPath, remotePath string) response.Envelope {
 		return fail("put", host, response.CodeTimeout, "scp timed out", to, nil)
 	}
 	if res.ExitCode != 0 {
-		code := classifyTransferError(res.ExitCode, res.Stderr)
+		code := transferErrorCode(res)
 		return fail("put", host, code,
 			fmt.Sprintf("scp failed: %s", strings.TrimSpace(res.Stderr)), to, nil)
 	}
