@@ -6,38 +6,6 @@ import (
 	"testing"
 )
 
-func TestListHostsSkipsPatterns(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config")
-	content := `
-Host *
-  Compression yes
-Host prod-api bastion
-  User deploy
-Host dev?
-  User dev
-# Host commented
-Host staging-web
-  HostName 10.0.0.1
-`
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hosts, err := ListHosts(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]bool{"prod-api": true, "bastion": true, "staging-web": true}
-	if len(hosts) != 3 {
-		t.Fatalf("hosts=%v", hosts)
-	}
-	for _, h := range hosts {
-		if !want[h] {
-			t.Fatalf("unexpected host %s in %v", h, hosts)
-		}
-	}
-}
-
 func TestListHostEntriesSkipsPatterns(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config")
@@ -224,12 +192,43 @@ Host prod-api
 	}
 }
 
-func TestListHostsMissingFile(t *testing.T) {
-	hosts, err := ListHosts(filepath.Join(t.TempDir(), "missing"))
+func TestListHostEntriesMatchDirectiveFlushesPreviousHostBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	content := `
+Host prod-api
+  User deploy
+  HostName 10.0.0.1
+  Port 2222
+  ProxyJump bastion
+
+Match host *.internal exec "test -f /tmp/flag"
+  User match-user
+  HostName 10.9.9.9
+  Port 2200
+  ProxyJump other-jump
+
+Host staging-web
+  User staging
+  HostName 10.0.0.2
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ListHostEntries(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hosts) != 0 {
-		t.Fatalf("want empty, got %v", hosts)
+	want := []HostEntry{
+		{Host: "prod-api", User: "deploy", HostName: "10.0.0.1", Port: "2222", ProxyJump: "bastion"},
+		{Host: "staging-web", User: "staging", HostName: "10.0.0.2"},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("entries len=%d (%+v), want %d", len(entries), entries, len(want))
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Fatalf("entries[%d] = %+v, want %+v", i, entries[i], want[i])
+		}
 	}
 }
